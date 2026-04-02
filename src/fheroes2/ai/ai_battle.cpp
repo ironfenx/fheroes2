@@ -1525,7 +1525,9 @@ Battle::Actions AI::BattlePlanner::archerDecision( Battle::Arena & arena, const 
 
             updateBestTarget( enemy->evaluateThreatForUnit( currentUnit ), -1 );
         }
+
         target.unit = nullptr;//Н¬Ан
+
         if ( target.unit ) {
             actions.emplace_back( Battle::Command::ATTACK, currentUnit.GetUID(), target.unit->GetUID(), -1, target.cell, 0 );
 
