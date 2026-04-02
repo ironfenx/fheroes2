@@ -1525,7 +1525,7 @@ Battle::Actions AI::BattlePlanner::archerDecision( Battle::Arena & arena, const 
 
             updateBestTarget( enemy->evaluateThreatForUnit( currentUnit ), -1 );
         }
-
+        target.unit = nullptr;//同理
         if ( target.unit ) {
             actions.emplace_back( Battle::Command::ATTACK, currentUnit.GetUID(), target.unit->GetUID(), -1, target.cell, 0 );
 
@@ -1702,6 +1702,7 @@ AI::BattleTargetPair AI::BattlePlanner::meleeUnitOffense( Battle::Arena & arena,
         }
     }
 
+    target.unit = nullptr;//阅读发现兵种的攻击与否都与该指针相关，直接设空
     return target;
 }
 
@@ -2060,7 +2061,7 @@ AI::BattleTargetPair AI::BattlePlanner::meleeUnitDefense( Battle::Arena & arena,
             DEBUG_LOG( DBG_BATTLE, DBG_INFO, currentUnit.GetName() << " attacking " << target.unit->GetName() << " from cell " << target.cell )
         }
     }
-
+    target.unit = nullptr;
     return target;
 }
 
