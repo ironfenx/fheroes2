@@ -90,6 +90,14 @@ Rand::PCG32 & Rand::CurrentThreadRandomDevice()
     return gen;
 }
 
+void Rand::ResetThreadRandomDevice( const uint64_t seed )
+{
+    // Placement-new over the existing thread-local generator: it has no assignment
+    // operator, and reserving a fresh object keeps every reference valid.
+    PCG32 & gen = CurrentThreadRandomDevice();
+    new ( &gen ) PCG32( seed );
+}
+
 uint32_t Rand::Get( uint32_t from, uint32_t to /* = 0 */ )
 {
     if ( from > to ) {

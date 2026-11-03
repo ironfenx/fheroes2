@@ -386,6 +386,7 @@ bool Battle::Unit::isIdling() const
 
 void Battle::Unit::NewTurn()
 {
+    _hasAttackedThisTurn = false;
     if ( isRegenerating() ) {
         _hitPoints = ArmyTroop::GetHitPoints();
     }
@@ -514,13 +515,13 @@ uint32_t Battle::Unit::getPotentialDamage( const Unit & enemy ) const
     return ( CalculateMinDamage( enemy ) + CalculateMaxDamage( enemy ) ) / 2;
 }
 
-uint32_t Battle::Unit::CalculateDamageUnit( const Unit & enemy, double dmg ) const
+uint32_t Battle::Unit::CalculateDamageUnit( const Unit & enemy, double dmg, const bool forceMelee, const Position * enemyPosition ) const
 {
     if ( isArchers() ) {
         // Melee penalty can be applied either if the archer is blocked by enemy units and cannot shoot,
         // or if he is not blocked, but was attacked by a friendly unit (for example, in the case of using
         // Berserk or Hypnotize spells) and deals retaliatory damage
-        if ( !isHandFighting() && !isHandFighting( *this, enemy ) ) {
+        if ( !forceMelee && !isHandFighting() && !isHandFighting( *this, enemy ) ) {
             // Hero's Archery skill may increase damage
             if ( GetCommander() ) {
                 dmg += ( dmg * GetCommander()->GetSecondarySkillValue( Skill::Secondary::ARCHERY ) / 100 );
@@ -576,7 +577,7 @@ uint32_t Battle::Unit::CalculateDamageUnit( const Unit & enemy, double dmg ) con
         dmg *= 2;
     }
 
-    int r = GetAttack() - enemy.GetDefense();
+    int r = GetAttack() - ( enemyPosition ? enemy.getDefenseAtPosition( *enemyPosition ) : enemy.GetDefense() );
     if ( enemy.isDragons() && Modes( SP_DRAGONSLAYER ) ) {
         r += Spell( Spell::DRAGONSLAYER ).ExtraValue();
     }
@@ -968,6 +969,11 @@ uint32_t Battle::Unit::GetAttack() const
 
 uint32_t Battle::Unit::GetDefense() const
 {
+    return getDefenseAtPosition( GetPosition() );
+}
+
+uint32_t Battle::Unit::getDefenseAtPosition( const Position & position ) const
+{
     uint32_t res = ArmyTroop::GetDefense();
 
     if ( Modes( SP_STONESKIN ) ) {
@@ -990,7 +996,9 @@ uint32_t Battle::Unit::GetDefense() const
 
     const Castle * castle = Arena::GetCastle();
 
-    if ( castle && castle->isBuild( BUILD_MOAT ) && ( Board::isMoatIndex( GetHeadIndex(), *this ) || Board::isMoatIndex( GetTailIndex(), *this ) ) ) {
+    if ( castle && castle->isBuild( BUILD_MOAT )
+         && ( ( position.GetHead() && Board::isMoatIndex( position.GetHead()->GetIndex(), *this ) )
+              || ( position.GetTail() && Board::isMoatIndex( position.GetTail()->GetIndex(), *this ) ) ) ) {
         const uint32_t step = GameStatic::GetBattleMoatReduceDefense();
 
         if ( step >= res ) {

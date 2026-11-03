@@ -85,7 +85,7 @@ namespace AI
 
         // Checks whether the limit of turns is exceeded for the attacking AI-controlled
         // hero and inserts an appropriate action to the action list if necessary
-        bool isLimitOfTurnsExceeded( const Battle::Arena & arena, Battle::Actions & actions );
+        bool isLimitOfTurnsExceeded( Battle::Arena & arena, Battle::Actions & actions );
 
         Battle::Actions planUnitTurn( Battle::Arena & arena, const Battle::Unit & currentUnit );
 

@@ -27,6 +27,7 @@
 
 #include "battle_arena.h"
 #include "battle_board.h"
+#include "battle_bridge.h"
 #include "battle_troop.h"
 #include "math_tools.h"
 
@@ -83,11 +84,11 @@ Battle::Position Battle::Position::GetPosition( const Unit & unit, const int32_t
         const auto checkCells = [&unit]( Cell * headCell, Cell * tailCell ) {
             Position pos;
 
-            if ( headCell == nullptr || ( !unit.GetPosition().contains( headCell->GetIndex() ) && !headCell->isPassable( true ) ) ) {
+            if ( headCell == nullptr || ( !unit.GetPosition().contains( headCell->GetIndex() ) && !headCell->isPassableForMovement( unit ) ) ) {
                 return pos;
             }
 
-            if ( tailCell == nullptr || ( !unit.GetPosition().contains( tailCell->GetIndex() ) && !tailCell->isPassable( true ) ) ) {
+            if ( tailCell == nullptr || ( !unit.GetPosition().contains( tailCell->GetIndex() ) && !tailCell->isPassableForMovement( unit ) ) ) {
                 return pos;
             }
 
@@ -120,7 +121,7 @@ Battle::Position Battle::Position::GetPosition( const Unit & unit, const int32_t
     else {
         Cell * headCell = Board::GetCell( dst );
 
-        if ( headCell != nullptr && ( unit.GetPosition().contains( headCell->GetIndex() ) || headCell->isPassable( true ) ) ) {
+        if ( headCell != nullptr && ( unit.GetPosition().contains( headCell->GetIndex() ) || headCell->isPassableForMovement( unit ) ) ) {
             result.first = headCell;
         }
     }
@@ -321,18 +322,27 @@ bool Battle::Cell::isPositionIncludePoint( const fheroes2::Point & pt ) const
     return AttackDirection::UNKNOWN != GetTriangleDirection( pt );
 }
 
+bool Battle::Cell::isPassableForMovement( const Unit & unit ) const
+{
+    const Bridge * bridge = Arena::GetBridge();
+    if ( bridge && _index == Arena::CASTLE_GATE_POS ) {
+        return bridge->isPassable( unit ) && _unit == nullptr;
+    }
+    return isPassable( true );
+}
+
 bool Battle::Cell::isPassableFromAdjacent( const Unit & unit, const Cell & adjacent ) const
 {
     assert( Board::isNearIndexes( _index, adjacent._index ) );
 
     if ( !unit.isWide() ) {
-        return isPassable( true );
+        return isPassableForMovement( unit );
     }
 
     const CellDirection dir = Board::GetDirection( adjacent._index, _index );
 
     if ( dir == CellDirection::LEFT || dir == CellDirection::RIGHT ) {
-        return isPassable( true ) || _index == unit.GetTailIndex();
+        return isPassableForMovement( unit ) || _index == unit.GetTailIndex();
     }
 
     // When a wide unit moves diagonally to the left (to the top left or bottom left cell), its tail should be on the right side (because units can't move "tail first"),
@@ -343,7 +353,7 @@ bool Battle::Cell::isPassableFromAdjacent( const Unit & unit, const Cell & adjac
 
     const Cell * tail = Board::GetCell( _index, tailDir );
 
-    return tail && tail->isPassable( true ) && isPassable( true );
+    return tail && tail->isPassableForMovement( unit ) && isPassableForMovement( unit );
 }
 
 bool Battle::Cell::isPassableForUnit( const Unit & unit ) const

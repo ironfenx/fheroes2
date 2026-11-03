@@ -980,6 +980,11 @@ bool Battle::Board::CanAttackFromCell( const Unit & unit, const int32_t from )
 
     assert( pos.isValidForUnit( unit ) );
 
+    return canAttackFromReachableCell( unit, from );
+}
+
+bool Battle::Board::canAttackFromReachableCell( const Unit & unit, const int32_t from )
+{
     const Castle * castle = Arena::GetCastle();
 
     // No moat - no further restrictions

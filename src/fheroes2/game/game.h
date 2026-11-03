@@ -71,6 +71,12 @@ namespace Game
     fheroes2::GameMode SelectScenario( const uint8_t humanPlayerCount );
     fheroes2::GameMode StartGame();
     fheroes2::GameMode StartBattleOnly();
+
+    // RL auto-loop mode: skips all UI, hardcodes two AI armies, and
+    // loops Battle::Loader() indefinitely for automated RL training.
+    // Triggered by FHEROES2_RL_AUTO_LOOP=1 environment variable.
+    void RunRLAutoLoop();
+
     fheroes2::GameMode DisplayLoadGameDialog();
     fheroes2::GameMode CompleteCampaignScenario( const bool isLoadingSaveFile );
     fheroes2::GameMode DisplayHighScores( bool isCampaign );

@@ -110,3 +110,42 @@ fheroes2.data
 fheroes2.js
 fheroes2.wasm
 fheroes2.wasm.map
+
+# Local collaboration records and installed dependencies
+/AGENTS.md
+/RL协作/
+.workbuddy/
+/3rdparty/
+/build_log*.txt
+/rebuild.bat
+/src/*.md
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# RL training artifacts and local experiments
+/src/rl_env/runs/
+/src/rl_env/backups/
+/src/rl_env/releases/
+/src/rl_env/ppo_fheroes2_tensorboard*/
+/src/rl_env/models/
+/src/rl_env/_*.py
+/src/rl_env/*.md
+!/src/rl_env/README.md
+!/src/rl_env/MODEL_CARD.md
+/src/rl_env/*.json
+/src/rl_env/*.jsonl
+/src/rl_env/*.zip
+/src/rl_env/*.npz
+/src/rl_env/*.npy
+/src/rl_env/*.pt
+/src/rl_env/*.pth
+/src/rl_env/*.html
+/src/rl_env/*.sh
+/src/rl_env/*.txt
+!/src/rl_env/requirements.txt
+*.bak

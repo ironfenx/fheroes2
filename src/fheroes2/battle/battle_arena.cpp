@@ -23,18 +23,26 @@
 
 #include "battle_arena.h"
 
+#include <SDL_timer.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <cstdint>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <numeric>
 #include <ostream>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 
 #include "ai_battle.h"
+#include "json.hpp"
 #include "army.h"
 #include "army_troop.h"
 #include "artifact.h"
@@ -46,6 +54,7 @@
 #include "battle_cell.h"
 #include "battle_command.h"
 #include "battle_interface.h"
+#include "battle_rl_bridge.h"
 #include "battle_tower.h"
 #include "battle_troop.h"
 #include "castle.h"
@@ -343,6 +352,111 @@ bool Battle::Arena::isAnyTowerPresent()
     return std::any_of( arena->_towers.begin(), arena->_towers.end(), []( const auto & twr ) { return twr && twr->isValid(); } );
 }
 
+namespace Battle
+{
+    struct RLSnapshotSession
+    {
+        struct Frame
+        {
+            Actions actions;
+            uint32_t uid;
+            uint32_t turn;
+            bool endOfTurn;
+            PlayerColor lastColor;
+            Rand::PCG32 random;
+            Rand::PCG32 threadRandom;
+            AI::BattlePlanner planner;
+            Result result;
+            std::string feedback, pendingAction, reason;
+            bool feedbackPending;
+            std::vector<std::string> events;
+        };
+        struct Snapshot
+        {
+            std::vector<std::shared_ptr<const Frame>> prefix;
+            std::string state, teacherReply;
+            unsigned int queries;
+            Rand::PCG32 random;
+            Rand::PCG32 threadRandom;
+            AI::BattlePlanner planner;
+        };
+        std::shared_ptr<::RLBridge> bridge;
+        std::vector<std::shared_ptr<const Frame>> history;
+        std::map<std::string, std::shared_ptr<const Snapshot>> snapshots;
+        std::shared_ptr<const Snapshot> restoring;
+        size_t cursor{ 0 };
+        std::string initialState;
+        uint64_t nextToken{ 0 };
+        const std::string id;
+        RLSnapshotSession()
+            : id( std::to_string( std::chrono::steady_clock::now().time_since_epoch().count() ) + ":" + std::to_string( nextId() ) )
+        {}
+        static uint64_t nextId()
+        {
+            static std::atomic<uint64_t> sequence{ 0 };
+            return ++sequence;
+        }
+    };
+}
+
+bool Battle::Arena::replayRLActions( Actions & actions, bool & endOfTurn )
+{
+    if ( !_rlSnapshotSession || !_rlSnapshotSession->restoring || _rlSnapshotSession->cursor == _rlSnapshotSession->restoring->prefix.size() ) {
+        return false;
+    }
+    const auto & frame = *_rlSnapshotSession->restoring->prefix[_rlSnapshotSession->cursor++];
+    if ( frame.uid != _currentUnit->GetUID() || frame.turn != _turnNumber ) {
+        throw std::logic_error( "RL snapshot command replay diverged" );
+    }
+    actions = frame.actions;
+    endOfTurn = frame.endOfTurn;
+    _lastActiveUnitArmyColor = frame.lastColor;
+    if ( endOfTurn ) {
+        // The standing/dead/immobilized branch marks the unit as moved even
+        // though its recorded command batch is empty.
+        _currentUnit->SetModes( TR_MOVED );
+    }
+    else if ( _bridge && !_currentUnit->Modes( MORALE_BAD ) ) {
+        _bridge->SetPassability( *_currentUnit );
+    }
+    _randomGenerator = frame.random;
+    Rand::CurrentThreadRandomDevice() = frame.threadRandom;
+    AI::BattlePlanner::Get() = frame.planner;
+    _battleResult = frame.result;
+    _rlLastActionFeedback = frame.feedback;
+    _rlPendingActionJson = frame.pendingAction;
+    _rlTerminationReason = frame.reason;
+    _rlActionFeedbackPending = frame.feedbackPending;
+    _rlEvents = frame.events;
+    return true;
+}
+
+void Battle::Arena::recordRLActions( const Actions & actions, bool endOfTurn )
+{
+    if ( _rlSnapshotSession && !_rlSnapshotSession->restoring ) {
+        _rlSnapshotSession->history.push_back( std::make_shared<RLSnapshotSession::Frame>( RLSnapshotSession::Frame{
+            actions, _currentUnit->GetUID(), _turnNumber, endOfTurn, _lastActiveUnitArmyColor,
+            _randomGenerator, Rand::CurrentThreadRandomDevice(), AI::BattlePlanner::Get(), _battleResult,
+            _rlLastActionFeedback, _rlPendingActionJson, _rlTerminationReason, _rlActionFeedbackPending, _rlEvents } ) );
+        _rlSnapshotSession->initialState = _rlInitialState;
+    }
+}
+
+bool Battle::Arena::requestRLRestore( const std::string & request )
+{
+    const auto message = nlohmann::json::parse( request, nullptr, false );
+    if ( !message.is_object() || !message.contains( "token" ) || !message["token"].is_string() ) {
+        return false;
+    }
+    const auto it = _rlSnapshotSession->snapshots.find( message["token"].get<std::string>() );
+    if ( it == _rlSnapshotSession->snapshots.end() ) {
+        return false;
+    }
+    _rlSnapshotSession->restoring = it->second;
+    _rlSnapshotSession->cursor = 0;
+    throw RLRestoreRequest{};
+}
+
 Battle::Arena::Arena( Army & attackingArmy, Army & defendingArmy, const int32_t tileIndex, const bool isShowInterface, Rand::PCG32 & randomGenerator )
     : castle( world.getCastleEntrance( Maps::GetPoint( tileIndex ) ) )
     , _isTown( castle != nullptr )
@@ -461,6 +575,10 @@ void Battle::Arena::UnitTurn( const Units & orderHistory )
 {
     assert( _currentUnit && _currentUnit->isValid() );
 
+    if ( _rlDiagnostics && _rlInitialState.empty() ) {
+        _rlInitialState = _rlBridge->serializeState( *this, *_currentUnit );
+    }
+
     DEBUG_LOG( DBG_BATTLE, DBG_TRACE, _currentUnit->String( true ) )
 
     if ( _currentUnit->isAffectedByMorale() ) {
@@ -477,11 +595,15 @@ void Battle::Arena::UnitTurn( const Units & orderHistory )
 
         Actions actions;
 
-        if ( _interface ) {
+        const bool replayed = replayRLActions( actions, endOfTurn );
+        if ( !replayed && _interface ) {
             _interface->getPendingActions( actions );
         }
 
-        if ( !actions.empty() ) {
+        if ( replayed ) {
+            // The original command batch includes native opponent planning and feedback.
+        }
+        else if ( !actions.empty() ) {
             // Pending actions from the user interface (such as toggling the auto combat on/off) have "already occurred"
             // and therefore should be handled first, before any other actions. Just skip the rest of the branches.
         }
@@ -505,7 +627,44 @@ void Battle::Arena::UnitTurn( const Units & orderHistory )
             }
 
             if ( ( _currentUnit->GetCurrentControl() & CONTROL_AI ) || ( _autoCombatColors & _currentUnit->GetCurrentColor() ) ) {
-                AI::BattlePlanner::Get().BattleTurn( *this, *_currentUnit, actions );
+                const char * dummyLoop = std::getenv( "FHEROES2_RL_DUMMY_LOOP" );
+                const bool dummyAttacker = _rlMode && dummyLoop != nullptr && std::string( dummyLoop ) == "1"
+                                           && _currentUnit->GetArmyColor() == getAttackingArmyColor();
+                if ( dummyAttacker ) {
+                    // Dummy training deliberately gives the left side no
+                    // action; only the defender is sent to Python RL.
+                    // A non-attacking policy loses after 1000 turns so the
+                    // curriculum cannot stall forever on repeated SKIP.
+                    if ( _turnNumber > 1000 ) {
+                        _rlTerminationReason = "dummy_turn_guard";
+                        _battleResult.attacker = RESULT_WINS;
+                        _battleResult.defender = RESULT_LOSS;
+                    }
+                    actions.emplace_back( Command::SKIP, _currentUnit->GetUID() );
+                }
+                else if ( _rlMode && shouldRLControlCurrentUnit() ) {
+                    rlUnitTurn( actions );
+                }
+                else {
+                    const char * teacherFlag = std::getenv( "FHEROES2_RL_TEACHER" );
+                    const bool teacher = _rlMode && _rlSide == RLSide::Observer && teacherFlag != nullptr && std::string( teacherFlag ) == "1";
+                    const std::string teacherState = teacher ? _rlBridge->serializeState( *this, *_currentUnit ) : std::string{};
+                    if ( _rlMode && _rlSide == RLSide::Observer && !teacher ) {
+                        if ( !_rlBridge->sendObservationState( *this, *_currentUnit ) ) {
+                            throw std::runtime_error( "Failed to send Rule AI observation" );
+                        }
+                    }
+                    AI::BattlePlanner::Get().BattleTurn( *this, *_currentUnit, actions );
+                    if ( teacher ) {
+                        const char * exportFlag = std::getenv( "FHEROES2_RL_EXPORT_ACTIONS" );
+                        const bool exportActionLabel = exportFlag != nullptr && std::string( exportFlag ) == "1";
+                        if ( !_rlBridge->sendTeacherState( teacherState, actions, *this, *_currentUnit, exportActionLabel ) ) {
+                            throw std::runtime_error( "Failed to send Rule AI teacher state" );
+                        }
+                        _rlActionFeedbackPending = true;
+                        _rlPendingActionJson = "{\"teacher\":true}";
+                    }
+                }
             }
             else {
                 assert( _interface != nullptr );
@@ -514,12 +673,34 @@ void Battle::Arena::UnitTurn( const Units & orderHistory )
             }
         }
 
+        if ( !replayed ) {
+            recordRLActions( actions, endOfTurn );
+        }
+        if ( !BattleValid() ) {
+            return;
+        }
+
         const uint64_t newStream = std::accumulate( actions.cbegin(), actions.cend(), _randomGenerator.getStream(),
                                                     []( const uint64_t stream, const Command & cmd ) { return cmd.updatePCG32Stream( stream ); } );
         _randomGenerator.setStream( newStream );
 
         while ( !actions.empty() ) {
-            ApplyAction( actions.front() );
+            const CommandType appliedType = actions.front().GetType();
+            const bool applied = ApplyAction( actions.front() );
+            if ( !applied && ( appliedType == CommandType::MOVE || appliedType == CommandType::ATTACK ) && _currentUnit != nullptr ) {
+                Command fallback( Command::SKIP, _currentUnit->GetUID() );
+                ApplyAction( fallback );
+            }
+            if ( _rlActionFeedbackPending ) {
+                if ( applied ) {
+                    setRLActionFeedback( "{\"status\":\"executed\",\"requested\":" + _rlPendingActionJson + "}" );
+                }
+                else {
+                    setRLActionFeedback( "{\"status\":\"fallback\",\"requested\":" + _rlPendingActionJson + ",\"actual\":{\"type\":\"SKIP\"},\"reason\":\"engine rejected " + std::to_string( static_cast<int>( appliedType ) ) + "\"}" );
+                }
+                _rlActionFeedbackPending = false;
+                _rlPendingActionJson.clear();
+            }
             actions.pop_front();
 
             board.removeDeadUnits();
@@ -926,6 +1107,11 @@ bool Battle::Arena::isSpellcastDisabled() const
 
 bool Battle::Arena::isDisableCastSpell( const Spell & spell, std::string * msg /* = nullptr */ ) const
 {
+    return isDisableCastSpellForHero( spell, GetCurrentCommander(), true, msg );
+}
+
+bool Battle::Arena::isDisableCastSpellForHero( const Spell & spell, const HeroBase * commander, const bool checkThisTurn, std::string * msg ) const
+{
     if ( isSpellcastDisabled() ) {
         if ( msg ) {
             *msg = _( "The Sphere of Negation artifact is in effect for this battle, disabling all combat spells." );
@@ -933,7 +1119,6 @@ bool Battle::Arena::isDisableCastSpell( const Spell & spell, std::string * msg /
         return true;
     }
 
-    const HeroBase * commander = GetCurrentCommander();
     if ( commander == nullptr ) {
         // This should not normally happen, but there are places where the ability to "basically"
         // cast a spell is checked before checking for the presence of a commanding hero.
@@ -943,7 +1128,7 @@ bool Battle::Arena::isDisableCastSpell( const Spell & spell, std::string * msg /
         return true;
     }
 
-    if ( commander->Modes( Heroes::SPELLCASTED ) ) {
+    if ( checkThisTurn && commander->Modes( Heroes::SPELLCASTED ) ) {
         if ( msg ) {
             *msg = _( "You have already cast a spell this round." );
         }
@@ -970,7 +1155,7 @@ bool Battle::Arena::isDisableCastSpell( const Spell & spell, std::string * msg /
         const Monster mons( spell );
         assert( mons.isValid() && mons.isElemental() );
 
-        const Unit * elem = GetCurrentForce().FindMode( CAP_SUMMONELEM );
+        const Unit * elem = getForce( commander->GetColor() ).FindMode( CAP_SUMMONELEM );
         if ( elem && elem->GetID() != mons.GetID() ) {
             if ( msg ) {
                 *msg = _( "You may only summon one type of elemental per combat." );
@@ -978,7 +1163,7 @@ bool Battle::Arena::isDisableCastSpell( const Spell & spell, std::string * msg /
             return true;
         }
 
-        if ( GetFreePositionNearHero( GetCurrentColor() ) < 0 ) {
+        if ( GetFreePositionNearHero( commander->GetColor() ) < 0 ) {
             if ( msg ) {
                 *msg = _( "There is no open space adjacent to your hero where you can summon an Elemental to." );
             }
@@ -997,7 +1182,7 @@ bool Battle::Arena::isDisableCastSpell( const Spell & spell, std::string * msg /
             continue;
         }
 
-        if ( isAbleToResurrectFromGraveyard( cell.GetIndex(), spell ) ) {
+        if ( isAbleToResurrectFromGraveyard( cell.GetIndex(), spell, commander ) ) {
             return false;
         }
     }
@@ -1008,18 +1193,20 @@ bool Battle::Arena::isDisableCastSpell( const Spell & spell, std::string * msg /
     return true;
 }
 
-bool Battle::Arena::isAbleToResurrectFromGraveyard( const int32_t index, const Spell & spell ) const
+bool Battle::Arena::isAbleToResurrectFromGraveyard( const int32_t index, const Spell & spell, const HeroBase * hero ) const
 {
     if ( !spell.isResurrect() ) {
         return false;
     }
 
-    const HeroBase * hero = GetCurrentCommander();
+    if ( hero == nullptr ) {
+        hero = GetCurrentCommander();
+    }
     if ( hero == nullptr ) {
         return false;
     }
 
-    const Unit * unit = getLastResurrectableUnitFromGraveyard( index, spell );
+    const Unit * unit = getLastResurrectableUnitFromGraveyardTmpl( _graveyard, hero, index, spell );
     if ( unit == nullptr ) {
         return false;
     }
@@ -1497,4 +1684,220 @@ bool Battle::Arena::CanToggleAutoCombat() const
     }
 
     return !( GetCurrentForce().GetControl() & CONTROL_AI );
+}
+
+void Battle::Arena::enableRLMode( uint16_t port, RLSide side, std::shared_ptr<RLSnapshotSession> session )
+{
+    _rlSide = side;
+    const char * diagnostics = std::getenv( "FHEROES2_RL_DIAGNOSTICS" );
+    _rlDiagnostics = diagnostics != nullptr && std::string( diagnostics ) == "1";
+
+    if ( session ) {
+        _rlSnapshotSession = std::move( session );
+        _rlBridge = _rlSnapshotSession->bridge;
+        _rlInitialState = _rlSnapshotSession->initialState;
+        _rlMode = true;
+        return;
+    }
+
+    // Retry connection for up to 60 seconds (Python may not be ready yet)
+    const int maxRetries = 60;
+    for ( int attempt = 1; attempt <= maxRetries; ++attempt ) {
+        _rlBridge = std::make_shared<RLBridge>( port );
+        if ( _rlBridge->connect() ) {
+            _rlMode = true;
+            if ( side != RLSide::Observer ) {
+                _rlSnapshotSession = std::make_shared<RLSnapshotSession>();
+                _rlSnapshotSession->bridge = _rlBridge;
+            }
+            const char * sideName = side == RLSide::Observer ? "observer" : ( side == RLSide::Both ) ? "both" : ( side == RLSide::Defender ) ? "defender" : "attacker";
+            ERROR_LOG( "RL mode enabled on port " << port << " (side: " << sideName << ", attempt " << attempt << "/" << maxRetries << ")" )
+            return;
+        }
+
+        _rlBridge.reset();
+        ERROR_LOG( "RL connect attempt " << attempt << "/" << maxRetries << " failed, retrying in 1s..." )
+        SDL_Delay( 1000 );
+    }
+
+    ERROR_LOG( "Failed to enable RL mode after " << maxRetries << " attempts: could not connect to Python agent on port " << port )
+    _rlBridge.reset();
+}
+
+bool Battle::Arena::shouldRLControlCurrentUnit() const
+{
+    if ( _currentUnit == nullptr ) {
+        return false;
+    }
+
+    if ( _rlSide == RLSide::Observer ) {
+        return false;
+    }
+
+    if ( _rlSide == RLSide::Both ) {
+        return true;
+    }
+
+    const PlayerColor unitColor = _currentUnit->GetArmyColor();
+    if ( _rlSide == RLSide::Defender ) {
+        return ( unitColor == getDefendingArmyColor() );
+    }
+    // RLSide::Attacker
+    return ( unitColor == getAttackingArmyColor() );
+}
+
+void Battle::Arena::rlUnitTurn( Actions & actions )
+{
+    assert( _currentUnit != nullptr && _rlBridge != nullptr );
+
+    // Reuse this exact decision snapshot: queries must not consume diagnostics
+    // or regenerate/reorder the offered actions.
+    std::string stateJson;
+    std::string teacherReply;
+    unsigned int queries = 0;
+    if ( _rlSnapshotSession->restoring ) {
+        const auto point = _rlSnapshotSession->restoring;
+        if ( _rlSnapshotSession->cursor != point->prefix.size() ) {
+            throw std::logic_error( "RL snapshot reached a decision before replay completed" );
+        }
+        stateJson = point->state;
+        const auto saved = nlohmann::json::parse( stateJson );
+        if ( saved.at( "current_unit_uid" ) != _currentUnit->GetUID() || saved.at( "turn_number" ) != _turnNumber ) {
+            throw std::logic_error( "RL snapshot reached the wrong decision" );
+        }
+        _randomGenerator = point->random;
+        Rand::CurrentThreadRandomDevice() = point->threadRandom;
+        AI::BattlePlanner::Get() = point->planner;
+        teacherReply = point->teacherReply;
+        queries = point->queries;
+        _rlLastActionFeedback = saved.value( "last_action_feedback", nlohmann::json::object() ).dump();
+        _rlEvents.clear();
+        _rlBridge->restoreOfferedActions( stateJson );
+        _rlSnapshotSession->history = point->prefix;
+        _rlSnapshotSession->restoring.reset();
+    }
+    else {
+        stateJson = _rlBridge->serializeState( *this, *_currentUnit );
+    }
+    std::string replyState = stateJson;
+    std::string actionJson;
+    while ( true ) {
+        actionJson = _rlBridge->requestAction( replyState );
+        const std::string type = RLBridge::parseRequestType( actionJson );
+        if ( type == "snapshot" ) {
+            _rlSnapshotSession->initialState = _rlInitialState;
+            const std::string token = _rlSnapshotSession->id + ":" + std::to_string( ++_rlSnapshotSession->nextToken );
+            _rlSnapshotSession->snapshots.emplace( token, std::make_shared<RLSnapshotSession::Snapshot>( RLSnapshotSession::Snapshot{
+                _rlSnapshotSession->history, stateJson, teacherReply, queries, _randomGenerator, Rand::CurrentThreadRandomDevice(), AI::BattlePlanner::Get() } ) );
+            auto reply = nlohmann::json::parse( stateJson );
+            reply["snapshot"] = { { "token", token } };
+            replyState = reply.dump();
+            continue;
+        }
+        if ( type == "restore" ) {
+            requestRLRestore( actionJson );
+            auto reply = nlohmann::json::parse( stateJson );
+            reply["status"] = "restore_failed";
+            reply["reason"] = "invalid or expired snapshot token";
+            replyState = reply.dump();
+            continue;
+        }
+        if ( type != "query_teacher" ) {
+            break;
+        }
+        if ( queries == 3 ) {
+            actions.emplace_back( Command::SKIP, _currentUnit->GetUID() );
+            setRLActionFeedback( R"({"status":"teacher_query_throttled","requested":{"type":"query_teacher"},"actual":{"type":"SKIP"},"reason":"maximum 3 queries per decision"})" );
+            return;
+        }
+        if ( queries == 0 ) {
+            // Native planning has persistent no-deaths counters and can set
+            // Result directly at their limit. Isolate those changes, as well
+            // as both random streams, from the real battle.
+            auto planner = AI::BattlePlanner::Get();
+            const auto savedResult = _battleResult;
+            const auto savedReason = _rlTerminationReason;
+            const auto savedRandom = _randomGenerator;
+            const auto savedThreadRandom = Rand::CurrentThreadRandomDevice();
+            Actions teacherActions;
+            planner.BattleTurn( *this, *_currentUnit, teacherActions );
+            _battleResult = savedResult;
+            _rlTerminationReason = savedReason;
+            _randomGenerator = savedRandom;
+            Rand::CurrentThreadRandomDevice() = savedThreadRandom;
+            teacherReply = RLBridge::withTeacherQuery( stateJson, teacherActions );
+        }
+        replyState = teacherReply;
+        ++queries;
+    }
+
+    // 3. Parse the action JSON into battle commands (with try-catch inside)
+    std::string feedback;
+    const bool accepted = _rlBridge->parseActionToCommands( actionJson, *_currentUnit, *this, actions, feedback );
+
+    // 4. Safety net: rejected or malformed actions become an explicit SKIP.
+    if ( actions.empty() ) {
+        actions.emplace_back( Command::SKIP, _currentUnit->GetUID() );
+    }
+
+    if ( accepted ) {
+        _rlActionFeedbackPending = true;
+        _rlPendingActionJson = actionJson;
+    }
+    else {
+        setRLActionFeedback( "{\"status\":\"fallback\",\"requested\":" + actionJson + ",\"actual\":{\"type\":\"SKIP\"},\"reason\":\"" + feedback + "\"}" );
+        DEBUG_LOG( DBG_BATTLE, DBG_WARN, "RL mode: rejected action, forcing SKIP for unit " << _currentUnit->GetUID() )
+    }
+}
+
+void Battle::Arena::sendRLTerminalState()
+{
+    if ( _rlMode && _rlBridge ) {
+        if ( _rlSnapshotSession && _rlSnapshotSession->restoring ) {
+            throw std::logic_error( "RL snapshot battle ended before the target decision" );
+        }
+        if ( !_rlBridge->sendTerminalState( *this, _battleResult ) ) {
+            ERROR_LOG( "RL mode: failed to send terminal state" )
+            return;
+        }
+        // A trial action can end the battle. Keep its tokens and connection alive
+        // until restore, explicit commit, or client close; do no post-battle work yet.
+        if ( _rlSnapshotSession && !_rlSnapshotSession->snapshots.empty() ) {
+            std::string request = _rlBridge->receiveRequest();
+            while ( RLBridge::parseRequestType( request ) == "restore" ) {
+                requestRLRestore( request );
+                auto reply = nlohmann::json::parse( _rlBridge->terminalState() );
+                reply["status"] = "restore_failed";
+                reply["reason"] = "invalid or expired snapshot token";
+                request = _rlBridge->requestAction( reply.dump() );
+            }
+        }
+    }
+}
+
+std::vector<Battle::Unit *> Battle::Arena::getRemainingUnitOrder() const
+{
+    Units result;
+    UpdateOrderOfUnits( *_attackingArmy, *_defendingArmy, _currentUnit,
+                        GetOppositeColor( _currentUnit ? _currentUnit->GetArmyColor() : _lastActiveUnitArmyColor ), {}, result );
+    if ( _currentUnit && _currentUnit->isValid() && !_currentUnit->Modes( TR_MOVED ) ) {
+        result.insert( result.begin(), _currentUnit );
+    }
+    return { result.begin(), result.end() };
+}
+
+double Battle::Arena::getDefenseConditionAtCell( const int32_t index ) const
+{
+    if ( !castle ) {
+        return 0.0;
+    }
+    for ( const CastleDefenseStructure structure : getEarthQuakeSpellTargets() ) {
+        if ( static_cast<int32_t>( getPositionOfCastleDefenseStructure( structure ) ) != index ) {
+            continue;
+        }
+        const double maximum = structure >= CastleDefenseStructure::WALL1 && structure <= CastleDefenseStructure::WALL4
+                                   ? ( castle->isFortificationBuilt() ? 3.0 : 2.0 ) : 1.0;
+        return getCastleDefenseStructureCondition( structure, SiegeWeaponType::EarthquakeSpell ) / maximum;
+    }
+    return 0.0;
 }

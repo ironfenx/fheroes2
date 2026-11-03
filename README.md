@@ -1,3 +1,16 @@
+# fheroes2 战斗 RL
+
+本分支在 fheroes2 引擎上增加 PPO 战斗训练、模型评估和前瞻搜索。
+
+- [RL 安装与使用](src/rl_env/README.md)
+- [选定模型与历史 0.650 评估说明](src/rl_env/MODEL_CARD.md)
+- [模型下载](https://github.com/tzl423/fheroes2/releases/tag/rl-0650-v1)
+- [后续开发分支](https://github.com/tzl423/fheroes2/tree/codex/rl-development)
+
+模型配合 Top-5 搜索的历史双侧平均胜率为 0.650，范围为指定英雄条件下的五组阵容。网络结构随源码发布，训练权重通过 Release 分发。
+
+---
+
 # fheroes2
 
 **fheroes2** is a recreation of the Heroes of Might and Magic II game engine.

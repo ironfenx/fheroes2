@@ -25,6 +25,7 @@
 
 #include <cassert>
 #include <cstddef>
+#include <exception>
 #include <initializer_list>
 #include <string>
 #include <utility>
@@ -44,6 +45,7 @@
 #include "heroes_indicator.h"
 #include "icn.h"
 #include "image.h"
+#include "logging.h"
 #include "localevent.h"
 #include "monster.h"
 #include "pal.h"
@@ -608,7 +610,64 @@ void Battle::Only::redrawOpponentsStats( const fheroes2::Point & top ) const
 void Battle::Only::StartBattle()
 {
     assert( armyInfo[0].hero != nullptr );
+    prepareBattle( false );
 
+    Settings & conf = Settings::Get();
+    Battle::Loader( ( armyInfo[0].hero ? armyInfo[0].hero->GetArmy() : armyInfo[0].monster ), ( armyInfo[1].hero ? armyInfo[1].hero->GetArmy() : armyInfo[1].monster ),
+                    1 );
+
+    conf.SetCurrentColor( PlayerColor::NONE );
+}
+
+void Battle::Only::StartRLDummyLoop()
+{
+    prepareBattle( true );
+
+    Army attackingArmy;
+    Army defendingArmy;
+    if ( armyInfo[0].hero != nullptr ) {
+        attackingArmy.Assign( armyInfo[0].hero->GetArmy() );
+    }
+    else {
+        attackingArmy.Assign( armyInfo[0].monster );
+    }
+    if ( armyInfo[1].hero != nullptr ) {
+        defendingArmy.Assign( armyInfo[1].hero->GetArmy() );
+    }
+    else {
+        defendingArmy.Assign( armyInfo[1].monster );
+    }
+
+    // Troops::Assign copies only troop slots. Preserve the Battle Only sides
+    // so defender-only RL control can identify the right-hand army.
+    attackingArmy.SetColor( armyInfo[0].player.GetColor() );
+    defendingArmy.SetColor( armyInfo[1].player.GetColor() );
+
+    Army attackingBackup;
+    Army defendingBackup;
+    attackingBackup.Assign( attackingArmy );
+    defendingBackup.Assign( defendingArmy );
+
+    uint32_t battleCount = 0;
+    while ( true ) {
+        ++battleCount;
+        attackingArmy.Assign( attackingBackup );
+        defendingArmy.Assign( defendingBackup );
+
+        try {
+            Battle::Loader( attackingArmy, defendingArmy, 1 );
+        }
+        catch ( const std::exception & e ) {
+            ERROR_LOG( "RL dummy loop: battle #" << battleCount << " failed: " << e.what() )
+        }
+        catch ( ... ) {
+            ERROR_LOG( "RL dummy loop: battle #" << battleCount << " failed with an unknown exception" )
+        }
+    }
+}
+
+void Battle::Only::prepareBattle( const bool forceAI )
+{
     Settings & conf = Settings::Get();
 
     conf.GetPlayers().Init( armyInfo[0].player.GetColor() | armyInfo[1].player.GetColor() );
@@ -618,6 +677,9 @@ void Battle::Only::StartBattle()
 
     for ( const int32_t idx : { 0, 1 } ) {
         Players::SetPlayerRace( armyInfo[idx].player.GetColor(), armyInfo[idx].player.GetRace() );
+        if ( forceAI ) {
+            armyInfo[idx].player.SetControl( CONTROL_AI );
+        }
         Players::SetPlayerControl( armyInfo[idx].player.GetColor(), armyInfo[idx].player.GetControl() );
         armyInfo[idx].controlType = armyInfo[idx].player.GetControl();
 
@@ -639,11 +701,6 @@ void Battle::Only::StartBattle()
     }
 
     _backupCompleted = true;
-
-    Battle::Loader( ( armyInfo[0].hero ? armyInfo[0].hero->GetArmy() : armyInfo[0].monster ), ( armyInfo[1].hero ? armyInfo[1].hero->GetArmy() : armyInfo[1].monster ),
-                    1 );
-
-    conf.SetCurrentColor( PlayerColor::NONE );
 }
 
 void Battle::Only::reset()
