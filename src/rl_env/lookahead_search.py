@@ -106,7 +106,8 @@ def main():
     ap.add_argument("--checkpoint", type=Path, required=True)
     ap.add_argument("--battles", type=int, default=40)
     ap.add_argument("--topk", type=int, default=3)
-    ap.add_argument("--max-steps", type=int, default=24)
+    ap.add_argument("--max-steps", type=int, default=100,
+                    help="hard cap on rollout length. 100 is far above the longest observed battle (~10 steps), so truncation never affects a normal game; it only stops runaway loops")
     ap.add_argument("--side", default="defender", choices=("defender","attacker"))
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()

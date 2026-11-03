@@ -1,3 +1,7 @@
+# fheroes2 RL 开发分支
+
+当前分支包含后续架构、训练与诊断实验。稳定发布与模型使用请看 [codex/rl-stable](https://github.com/tzl423/fheroes2/tree/codex/rl-stable)。
+
 # fheroes2 战斗 RL
 
 本分支在 fheroes2 引擎上增加 PPO 战斗训练、模型评估和前瞻搜索。

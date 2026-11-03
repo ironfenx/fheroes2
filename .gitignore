@@ -134,6 +134,7 @@ __pycache__/
 /src/rl_env/ppo_fheroes2_tensorboard*/
 /src/rl_env/models/
 /src/rl_env/_*.py
+!/src/rl_env/_hang_child.py
 /src/rl_env/*.md
 !/src/rl_env/README.md
 !/src/rl_env/MODEL_CARD.md
