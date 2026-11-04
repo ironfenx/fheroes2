@@ -177,6 +177,8 @@ namespace Battle
 
         // Checks that the cell is passable for a given unit located in a certain adjacent cell
         bool isPassableFromAdjacent( const Unit & unit, const Cell & adjacent ) const;
+        // Read bridge passability for this unit without changing the board object.
+        bool isPassableForMovement( const Unit & unit ) const;
         // Checks that the cell is passable for a given unit, i.e. unit can occupy it with his head or tail
         bool isPassableForUnit( const Unit & unit ) const;
         // Checks that the cell is passable, i.e. does not contain an obstacle or (optionally) a unit

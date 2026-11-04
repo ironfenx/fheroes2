@@ -56,7 +56,7 @@ namespace Battle
             const int32_t cellIdx = cell.GetIndex();
             assert( Board::isValidIndex( cellIdx ) );
 
-            boardStatus[cellIdx] = cell.isPassable( true );
+            boardStatus[cellIdx] = cell.isPassableForMovement( unit );
         }
 
         auto currentSettings = std::tie( _pathStart, _speed, _isWide, _isFlying, _color, _boardStatus );
@@ -287,7 +287,13 @@ namespace Battle
 
             assert( index.first != -1 );
 
-            boardIndexes.insert( index.first );
+            // Commands address a wide unit by the head cell. Some cached
+            // positions can only be resolved as a tail cell from its current
+            // orientation and would be rejected by ApplyActionMove.
+            const Position position = Position::GetReachable( unit, index.first );
+            if ( position.GetHead() != nullptr && position.GetHead()->GetIndex() == index.first ) {
+                boardIndexes.insert( index.first );
+            }
         }
 
         Indexes result;

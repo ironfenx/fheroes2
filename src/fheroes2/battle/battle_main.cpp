@@ -25,6 +25,8 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <iostream>
 #include <ostream>
 #include <set>
 #include <string>
@@ -51,6 +53,7 @@
 #include "rand.h"
 #include "resource.h"
 #include "settings.h"
+#include "serialize.h"
 #include "skill.h"
 #include "spell.h"
 #include "spell_storage.h"
@@ -276,6 +279,9 @@ namespace
 
     void restoreFundsOfCommandersKingdom( const HeroBase * commander, const Funds & initialFunds )
     {
+        if ( commander == nullptr ) {
+            return;
+        }
         Kingdom * kingdom = getKingdomOfCommander( commander );
         assert( kingdom != nullptr );
 
@@ -324,6 +330,9 @@ Battle::Result Battle::Loader( Army & attackingArmy, Army & defendingArmy, const
     }();
 
     const Funds attackingKingdomInitialFunds = [attackingArmyCommander]() -> Funds {
+        if ( attackingArmyCommander == nullptr ) {
+            return {};
+        }
         const Kingdom * kingdom = getKingdomOfCommander( attackingArmyCommander );
         if ( kingdom == nullptr ) {
             return {};
@@ -350,6 +359,9 @@ Battle::Result Battle::Loader( Army & attackingArmy, Army & defendingArmy, const
     }();
 
     const Funds defendingKingdomInitialFunds = [defendingArmyCommander]() -> Funds {
+        if ( defendingArmyCommander == nullptr ) {
+            return {};
+        }
         const Kingdom * kingdom = getKingdomOfCommander( defendingArmyCommander );
         if ( kingdom == nullptr ) {
             return {};
@@ -383,17 +395,79 @@ Battle::Result Battle::Loader( Army & attackingArmy, Army & defendingArmy, const
 
     const uint32_t battleSeed = computeBattleSeed( tileIndex, world.GetMapSeed(), attackingArmy, defendingArmy );
 
+    const auto initialThreadRandom = Rand::CurrentThreadRandomDevice();
+    // Reuse the existing HeroBase serializer: includes mana, movement, modes,
+    // primary attributes, spellbook and artifacts without adding a partial clone API.
+    RWStreamBuf initialAttackerHero, initialDefenderHero;
+    if ( attackingArmyCommander ) {
+        initialAttackerHero << *attackingArmyCommander;
+    }
+    if ( defendingArmyCommander ) {
+        initialDefenderHero << *defendingArmyCommander;
+    }
+    std::shared_ptr<RLSnapshotSession> rlSession;
     while ( true ) {
         Rand::PCG32 randomGenerator( battleSeed );
         Arena arena( attackingArmy, defendingArmy, tileIndex, showBattle, randomGenerator );
 
+        // Check for RL mode via environment variable
+        if ( const char * rlPortEnv = std::getenv( "FHEROES2_RL_PORT" ) ) {
+            const uint16_t rlPort = static_cast<uint16_t>( std::atoi( rlPortEnv ) );
+            ERROR_LOG( "RL TRACE: FHEROES2_RL_PORT=" << rlPortEnv << " (port=" << rlPort << ")" )
+            if ( rlPort > 0 ) {
+                // Determine which side(s) the Python RL agent should control.
+                // FHEROES2_RL_SIDE can be: "both" (default), "defender", or "attacker".
+                Arena::RLSide rlSide = Arena::RLSide::Both;
+                if ( const char * rlSideEnv = std::getenv( "FHEROES2_RL_SIDE" ) ) {
+                    const std::string sideStr( rlSideEnv );
+                    ERROR_LOG( "RL TRACE: FHEROES2_RL_SIDE=" << sideStr )
+                    if ( sideStr == "defender" ) {
+                        rlSide = Arena::RLSide::Defender;
+                    }
+                    else if ( sideStr == "attacker" ) {
+                        rlSide = Arena::RLSide::Attacker;
+                    }
+                    else if ( sideStr == "observer" ) {
+                        rlSide = Arena::RLSide::Observer;
+                    }
+                    // "both" or any other value falls through to RLSide::Both
+                }
+                ERROR_LOG( "RL TRACE: calling enableRLMode(" << rlPort << ", side=" << static_cast<int>(rlSide) << ")" )
+                arena.enableRLMode( rlPort, rlSide, rlSession );
+                rlSession = arena.getRLSnapshotSession();
+                ERROR_LOG( "RL TRACE: enableRLMode returned, rlMode=" << arena.isRLMode() )
+            }
+        }
+        else {
+            ERROR_LOG( "RL TRACE: FHEROES2_RL_PORT not set in environment" )
+        }
+
         DEBUG_LOG( DBG_BATTLE, DBG_INFO, "attacking army: " << attackingArmy.String() )
         DEBUG_LOG( DBG_BATTLE, DBG_INFO, "defending army: " << defendingArmy.String() )
 
-        while ( arena.BattleValid() ) {
-            arena.Turns();
+        try {
+            while ( arena.BattleValid() ) {
+                arena.Turns();
+            }
+            result = arena.GetResult();
+            arena.sendRLTerminalState();
         }
-        result = arena.GetResult();
+        catch ( const RLRestoreRequest & ) {
+            // Rebuild the complete turn stack, retaining only the bridge/session.
+            // Army synchronization and post-battle side effects have not run yet.
+            if ( attackingArmyCommander ) {
+                initialAttackerHero.seek( 0 );
+                initialAttackerHero >> *attackingArmyCommander;
+                restoreFundsOfCommandersKingdom( attackingArmyCommander, attackingKingdomInitialFunds );
+            }
+            if ( defendingArmyCommander ) {
+                initialDefenderHero.seek( 0 );
+                initialDefenderHero >> *defendingArmyCommander;
+                restoreFundsOfCommandersKingdom( defendingArmyCommander, defendingKingdomInitialFunds );
+            }
+            Rand::CurrentThreadRandomDevice() = initialThreadRandom;
+            continue;
+        }
 
         HeroBase * const winnerHero = ( result.attacker & RESULT_WINS ? attackingArmyCommander : ( result.defender & RESULT_WINS ? defendingArmyCommander : nullptr ) );
         HeroBase * const loserHero = ( result.attacker & RESULT_LOSS ? attackingArmyCommander : ( result.defender & RESULT_LOSS ? defendingArmyCommander : nullptr ) );
@@ -427,6 +501,7 @@ Battle::Result Battle::Loader( Army & attackingArmy, Army & defendingArmy, const
                 restoreFundsOfCommandersKingdom( defendingArmyCommander, defendingKingdomInitialFunds );
             }
 
+            rlSession.reset();
             continue;
         }
 

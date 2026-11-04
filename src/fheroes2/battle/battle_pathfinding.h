@@ -100,6 +100,13 @@ namespace Battle
         // Returns the indexes of all cells that can be occupied by the given unit's head on the current turn
         Indexes getAllAvailableMoves( const Unit & unit );
 
+        // Inspect a single evaluated graph without rescanning the board for each node.
+        const std::unordered_map<BattleNodeIndex, BattleNode, BattleNodeIndexHash> & getReachableNodes( const Unit & unit )
+        {
+            reEvaluateIfNeeded( unit );
+            return _cache;
+        }
+
         // Returns the position on the path for the given unit to the given position, which is reachable on the current
         // turn and is as close as possible to the destination (excluding the current position of the unit). If the given
         // position is unreachable by the given unit, then an empty Position object is returned.

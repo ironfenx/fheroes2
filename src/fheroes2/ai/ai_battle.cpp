@@ -627,7 +627,7 @@ void AI::BattlePlanner::BattleTurn( Battle::Arena & arena, const Battle::Unit & 
     actions.insert( actions.end(), plannedActions.begin(), plannedActions.end() );
 }
 
-bool AI::BattlePlanner::isLimitOfTurnsExceeded( const Battle::Arena & arena, Battle::Actions & actions )
+bool AI::BattlePlanner::isLimitOfTurnsExceeded( Battle::Arena & arena, Battle::Actions & actions )
 {
     const PlayerColor currentColor = arena.GetCurrentColor();
 
@@ -662,6 +662,14 @@ bool AI::BattlePlanner::isLimitOfTurnsExceeded( const Battle::Arena & arena, Bat
 
     // We have gone beyond the limit on the number of turns without deaths and have to stop
     if ( _numberOfRemainingTurnsWithoutDeaths == 0 ) {
+        arena.setRLTerminationReason( "rule_no_deaths_guard" );
+        // Headless RL courses have no hero to retreat. Preserve the native
+        // limit as an explicit guard result, rather than dereferencing null.
+        if ( arena.isRLMode() && arena.GetCurrentCommander() == nullptr ) {
+            arena.GetResult().attacker = Battle::RESULT_LOSS;
+            arena.GetResult().defender = Battle::RESULT_WINS;
+            return true;
+        }
         // If this is an auto combat (and not a quick combat, because the battle UI is present), then turn it off until the end of the battle
         if ( arena.AutoCombatInProgress() && Battle::Arena::GetInterface() != nullptr ) {
             assert( arena.CanToggleAutoCombat() );
@@ -1526,8 +1534,6 @@ Battle::Actions AI::BattlePlanner::archerDecision( Battle::Arena & arena, const 
             updateBestTarget( enemy->evaluateThreatForUnit( currentUnit ), -1 );
         }
 
-        target.unit = nullptr;//同理
-
         if ( target.unit ) {
             actions.emplace_back( Battle::Command::ATTACK, currentUnit.GetUID(), target.unit->GetUID(), -1, target.cell, 0 );
 
@@ -1704,7 +1710,6 @@ AI::BattleTargetPair AI::BattlePlanner::meleeUnitOffense( Battle::Arena & arena,
         }
     }
 
-    target.unit = nullptr;//阅读发现兵种的攻击与否都与该指针相关，直接设空
     return target;
 }
 
@@ -2063,7 +2068,6 @@ AI::BattleTargetPair AI::BattlePlanner::meleeUnitDefense( Battle::Arena & arena,
             DEBUG_LOG( DBG_BATTLE, DBG_INFO, currentUnit.GetName() << " attacking " << target.unit->GetName() << " from cell " << target.cell )
         }
     }
-    target.unit = nullptr;
     return target;
 }
 

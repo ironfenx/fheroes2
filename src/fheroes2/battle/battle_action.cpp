@@ -49,6 +49,7 @@
 #include "heroes.h"
 #include "heroes_base.h"
 #include "kingdom.h"
+#include "json.hpp"
 #include "logging.h"
 #include "monster.h"
 #include "monster_info.h"
@@ -140,7 +141,7 @@ namespace
     }
 }
 
-void Battle::Arena::BattleProcess( Unit & attacker, Unit & defender, int32_t tgt /* = -1 */, int dir /* = -1 */ )
+void Battle::Arena::BattleProcess( Unit & attacker, Unit & defender, int32_t tgt /* = -1 */, int dir /* = -1 */, const char * phase /* = "attack" */ )
 {
     if ( tgt < 0 ) {
         tgt = calculateAttackTarget( attacker, attacker.GetPosition(), defender );
@@ -203,7 +204,25 @@ void Battle::Arena::BattleProcess( Unit & attacker, Unit & defender, int32_t tgt
     }
 
     uint32_t resurrected = 0;
+    std::vector<uint32_t> beforeHP;
+    if ( _rlDiagnostics ) {
+        for ( const auto & target : attackTargets ) {
+            beforeHP.push_back( target.defender->GetHitPoints() );
+        }
+    }
     TargetsApplyDamage( attacker, attackTargets, resurrected );
+
+    if ( _rlDiagnostics ) {
+        for ( size_t i = 0; i < attackTargets.size(); ++i ) {
+            const auto & target = attackTargets[i];
+            const nlohmann::json event = { { "type", "damage" }, { "phase", phase }, { "turn", _turnNumber },
+                                          { "actor_uid", attacker.GetUID() }, { "target_uid", target.defender->GetUID() },
+                                          { "actor_side", attacker.GetArmyColor() == getAttackingArmyColor() ? "attacker" : "defender" },
+                                          { "hp_before", beforeHP[i] }, { "hp_after", target.defender->isValid() ? target.defender->GetHitPoints() : 0 },
+                                          { "rolled_damage", target.damage }, { "killed", target.killed }, { "resurrected", resurrected } };
+            _rlEvents.push_back( event.dump() );
+        }
+    }
 
     if ( _interface ) {
         _interface->RedrawActionAttackPart2( attacker, defender, attackTargets, resurrected );
@@ -282,6 +301,8 @@ void Battle::Arena::moveUnit( Unit * unit, const int32_t dst )
     }
 
     assert( checkMoveParams( unit, dst ) );
+
+    const int32_t from = unit->GetHeadIndex();
 
     Position pos = Position::GetReachable( *unit, dst );
     assert( pos.isValidForUnit( unit ) );
@@ -362,50 +383,53 @@ void Battle::Arena::moveUnit( Unit * unit, const int32_t dst )
 
     unit->SetPosition( finalPos );
     unit->UpdateDirection();
+    if ( _rlDiagnostics ) {
+        const nlohmann::json event = { { "type", "move" }, { "turn", _turnNumber }, { "actor_uid", unit->GetUID() },
+                                      { "from", from }, { "to", unit->GetHeadIndex() } };
+        _rlEvents.push_back( event.dump() );
+    }
 }
 
-void Battle::Arena::ApplyAction( Command & cmd )
+bool Battle::Arena::ApplyAction( Command & cmd )
 {
     switch ( cmd.GetType() ) {
     case CommandType::SPELLCAST:
         ApplyActionSpellCast( cmd );
-        break;
+        return true;
     case CommandType::ATTACK:
-        ApplyActionAttack( cmd );
-        break;
+        return ApplyActionAttack( cmd );
     case CommandType::MOVE:
-        ApplyActionMove( cmd );
-        break;
+        return ApplyActionMove( cmd );
     case CommandType::SKIP:
         ApplyActionSkip( cmd );
-        break;
+        return true;
     case CommandType::MORALE:
         ApplyActionMorale( cmd );
-        break;
+        return true;
 
     case CommandType::TOWER:
         ApplyActionTower( cmd );
-        break;
+        return true;
     case CommandType::CATAPULT:
         ApplyActionCatapult( cmd );
-        break;
+        return true;
 
     case CommandType::RETREAT:
         ApplyActionRetreat( cmd );
-        break;
+        return true;
     case CommandType::SURRENDER:
         ApplyActionSurrender( cmd );
-        break;
+        return true;
 
     case CommandType::TOGGLE_AUTO_COMBAT:
         ApplyActionToggleAutoCombat( cmd );
-        break;
+        return true;
     case CommandType::QUICK_COMBAT:
         ApplyActionQuickCombat( cmd );
-        break;
+        return true;
 
     default:
-        break;
+        return false;
     }
 }
 
@@ -446,6 +470,8 @@ void Battle::Arena::ApplyActionSpellCast( Command & cmd )
 
     DEBUG_LOG( DBG_BATTLE, DBG_TRACE, commander->GetName() << ", color: " << Color::String( commander->GetColor() ) << ", spell: " << spell.GetName() )
 
+    const uint32_t manaBefore = commander->GetSpellPoints();
+
     switch ( spell.GetID() ) {
     case Spell::TELEPORT:
         _applyActionSpellTeleport( cmd );
@@ -474,11 +500,31 @@ void Battle::Arena::ApplyActionSpellCast( Command & cmd )
     commander->SetModes( Heroes::SPELLCASTED );
     commander->SpellCasted( spell );
 
+    if ( _rlDiagnostics ) {
+        const nlohmann::json event = { { "type", "spellcast" }, { "turn", _turnNumber }, { "spell_id", spell.GetID() },
+                                      { "actor_uid", _currentUnit ? _currentUnit->GetUID() : 0 },
+                                      { "actor_side", commander->GetColor() == getAttackingArmyColor() ? "attacker" : "defender" },
+                                      { "mana_before", manaBefore }, { "mana_after", commander->GetSpellPoints() } };
+        _rlEvents.push_back( event.dump() );
+    }
+
     // Save the spell for the Eagle Eye skill
     _usedSpells.Append( spell );
 }
 
-void Battle::Arena::ApplyActionAttack( Command & cmd )
+bool Battle::Arena::isRLAttackGeometryEquivalent( const Unit & attacker, const Unit & defender, const int32_t dst, const int32_t target, const int direction )
+{
+    const Position position = dst == -1 ? attacker.GetPosition() : Position::GetReachable( attacker, dst );
+    if ( position.GetHead() == nullptr ) {
+        return false;
+    }
+    const int32_t automaticTarget = calculateAttackTarget( attacker, position, defender );
+    const int32_t nativeTarget = target < 0 ? automaticTarget : target;
+    const CellDirection nativeDirection = direction < 0 ? calculateAttackDirection( attacker, position, nativeTarget ) : static_cast<CellDirection>( direction );
+    return nativeTarget == automaticTarget && nativeDirection == calculateAttackDirection( attacker, position, automaticTarget );
+}
+
+bool Battle::Arena::ApplyActionAttack( Command & cmd )
 {
     const auto checkParameters = []( const Unit * attacker, const Unit * defender, const int32_t dst, int32_t tgt, int dir ) {
         if ( attacker == nullptr || !attacker->isValid() ) {
@@ -581,7 +627,7 @@ void Battle::Arena::ApplyActionAttack( Command & cmd )
         assert( 0 );
 #endif
 
-        return;
+        return false;
     }
 
     moveUnit( attacker, dst );
@@ -593,18 +639,19 @@ void Battle::Arena::ApplyActionAttack( Command & cmd )
 
     defender->SetBlindRetaliation( defender->Modes( SP_BLIND ) );
 
+    attacker->recordAttack();
     BattleProcess( *attacker, *defender, tgt, dir );
 
     if ( defender->isValid() ) {
         if ( handfighting && !attacker->isIgnoringRetaliation() && defender->isRetaliationAllowed() ) {
-            BattleProcess( *defender, *attacker );
+            BattleProcess( *defender, *attacker, -1, -1, "retaliation" );
             defender->setRetaliationAsCompleted();
         }
 
         if ( doubleAttack && attacker->isValid() && !attacker->isImmovable() ) {
             DEBUG_LOG( DBG_BATTLE, DBG_TRACE, "double attack" )
 
-            BattleProcess( *attacker, *defender, tgt, dir );
+            BattleProcess( *attacker, *defender, tgt, dir, "second_attack" );
         }
     }
 
@@ -624,9 +671,10 @@ void Battle::Arena::ApplyActionAttack( Command & cmd )
     }
 
     attacker->SetModes( TR_MOVED );
+    return true;
 }
 
-void Battle::Arena::ApplyActionMove( Command & cmd )
+bool Battle::Arena::ApplyActionMove( Command & cmd )
 {
     const auto checkParameters = []( const Unit * unit, const int32_t dst ) {
         if ( unit == nullptr || !unit->isValid() ) {
@@ -657,12 +705,13 @@ void Battle::Arena::ApplyActionMove( Command & cmd )
         assert( 0 );
 #endif
 
-        return;
+        return false;
     }
 
     moveUnit( unit, dst );
 
     unit->SetModes( TR_MOVED );
+    return true;
 }
 
 void Battle::Arena::ApplyActionSkip( Command & cmd )
@@ -701,6 +750,11 @@ void Battle::Arena::ApplyActionSkip( Command & cmd )
 
     if ( _interface ) {
         _interface->RedrawActionSkipStatus( *unit );
+    }
+    if ( _rlDiagnostics ) {
+        const nlohmann::json event = { { "type", "skip" }, { "turn", _turnNumber }, { "actor_uid", unit->GetUID() },
+                                      { "cell", unit->GetHeadIndex() }, { "has_moved", unit->isModes( TR_MOVED ) } };
+        _rlEvents.push_back( event.dump() );
     }
 }
 
@@ -1450,7 +1504,25 @@ void Battle::Arena::_applyActionSpellDefaults( Command & cmd, const Spell & spel
         }
     }
 
+    std::vector<uint32_t> beforeHP, beforeCount;
+    if ( _rlDiagnostics ) {
+        for ( const auto & target : targets ) {
+            beforeHP.push_back( target.defender->isValid() ? target.defender->GetHitPoints() : 0 );
+            beforeCount.push_back( target.defender->isValid() ? target.defender->GetCount() : 0 );
+        }
+    }
     TargetsApplySpell( commander, spell, targets );
+    if ( _rlDiagnostics ) {
+        for ( size_t i = 0; i < targets.size(); ++i ) {
+            const Unit & target = *targets[i].defender;
+            const nlohmann::json event = { { "type", "spell_effect" }, { "turn", _turnNumber }, { "spell_id", spell.GetID() },
+                                          { "actor_side", commander->GetColor() == getAttackingArmyColor() ? "attacker" : "defender" },
+                                          { "target_uid", target.GetUID() }, { "hp_before", beforeHP[i] },
+                                          { "hp_after", target.isValid() ? target.GetHitPoints() : 0 },
+                                          { "count_before", beforeCount[i] }, { "count_after", target.isValid() ? target.GetCount() : 0 } };
+            _rlEvents.push_back( event.dump() );
+        }
+    }
 
     if ( _interface ) {
         _interface->redrawActionSpellCastPart2( spell, targets );

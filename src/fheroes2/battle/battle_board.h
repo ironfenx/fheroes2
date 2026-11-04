@@ -163,6 +163,9 @@ namespace Battle
         // to the given index
         static bool CanAttackTargetFromPosition( const Unit & attacker, const Unit & target, const int32_t dst );
 
+        // Moat restriction only; the caller has already established reachability.
+        static bool canAttackFromReachableCell( const Unit & unit, int32_t from );
+
     private:
         void SetCobjObject( const int icn, const uint32_t dst );
     };

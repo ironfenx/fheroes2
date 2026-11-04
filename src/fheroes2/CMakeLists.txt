@@ -105,6 +105,7 @@ target_include_directories(
 	spell
 	system
 	world
+	../thirdparty/json
 	)
 
 target_link_libraries(
@@ -112,3 +113,7 @@ target_link_libraries(
 	engine
 	${USE_SDL_VERSION}::${USE_SDL_VERSION}main
 	)
+
+if(MSVC)
+	target_link_libraries(fheroes2 ws2_32)
+endif()

@@ -506,6 +506,12 @@ public:
         return _seed;
     }
 
+    // Only for the explicit RL AUTO_LOOP scenario runner, before Battle::Loader.
+    void setRLBattleSeed( const uint32_t seed )
+    {
+        _seed = seed;
+    }
+
     uint32_t GetWeekSeed() const;
 
     bool isAnyKingdomVisited( const MP2::MapObjectType objectType, const int32_t dstIndex ) const;

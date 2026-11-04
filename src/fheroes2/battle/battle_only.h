@@ -79,6 +79,11 @@ namespace Battle
 
         void StartBattle();
 
+        // Starts repeated battles after the one-time Battle Only setup. The
+        // attacker is forced to AI control and its turns are handled as SKIP
+        // by Arena when RL dummy mode is enabled.
+        void StartRLDummyLoop();
+
         void reset();
 
     private:
@@ -141,5 +146,7 @@ namespace Battle
         static void updateArmyUI( ArmyUI & ui, Heroes * hero, const fheroes2::Point & offset, const uint8_t armyId );
 
         static void copyHero( const Heroes & in, Heroes & out );
+
+        void prepareBattle( const bool forceAI );
     };
 }

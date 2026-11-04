@@ -27,9 +27,13 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
+#include <fstream>
+#include <iostream>
 #include <memory>
 #include <ostream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -39,6 +43,7 @@
 #include "army.h"
 #include "audio.h"
 #include "audio_manager.h"
+#include "battle.h"
 #include "battle_only.h"
 #include "castle.h"
 #include "color.h"
@@ -48,6 +53,7 @@
 #include "game_delays.h"
 #include "game_hotkeys.h"
 #include "game_interface.h" // IWYU pragma: associated
+#include "rand.h"
 #include "game_io.h"
 #include "game_mode.h"
 #include "game_over.h"
@@ -62,6 +68,7 @@
 #include "interface_radar.h"
 #include "interface_status.h"
 #include "kingdom.h"
+#include "json.hpp"
 #include "localevent.h"
 #include "logging.h"
 #include "m82.h"
@@ -230,11 +237,225 @@ fheroes2::GameMode Game::StartBattleOnly()
         }
 
         world.setUniformTerrain( battleOnlySetup.terrainType() );
-        battleOnlySetup.StartBattle();
+        const char * dummyLoop = std::getenv( "FHEROES2_RL_DUMMY_LOOP" );
+        if ( dummyLoop != nullptr && std::string( dummyLoop ) == "1" ) {
+            ERROR_LOG( "RL dummy loop: Battle Only setup complete, repeating configured battle" )
+            battleOnlySetup.StartRLDummyLoop();
+        }
+        else {
+            battleOnlySetup.StartBattle();
+        }
         break;
     }
 
     return fheroes2::GameMode::MAIN_MENU;
+}
+
+void Game::RunRLAutoLoop()
+{
+    // --- RL Auto-Loop Mode ---
+    // Skips all UI and main menu. Hardcodes two AI-controlled armies
+    // and loops Battle::Loader() indefinitely for automated RL training.
+    // Triggered by FHEROES2_RL_AUTO_LOOP=1 environment variable.
+
+    ERROR_LOG( "RL Auto-Loop mode activated — skipping UI" )
+
+    Settings & conf = Settings::Get();
+    conf.SetGameType( Game::TYPE_BATTLEONLY );
+
+    // 1. Generate a simple battle-only map
+    const int32_t terrainType = Maps::Ground::GRASS;
+    world.generateBattleOnlyMap( terrainType );
+    world.setUniformTerrain( terrainType );
+
+    ERROR_LOG( "RL Auto-Loop: map generated, setting up players" )
+
+    // 2. Set up two AI players
+    const PlayerColor attColor = PlayerColor::BLUE;
+    const PlayerColor defColor = PlayerColor::RED;
+
+    conf.GetPlayers().Init( attColor | defColor );
+    world.InitKingdoms();
+
+    Players::SetPlayerControl( attColor, CONTROL_AI );
+    Players::SetPlayerControl( defColor, CONTROL_AI );
+
+    conf.SetCurrentColor( attColor );
+
+    // 3. Create hardcoded armies (both AI-controlled so RL can intercept)
+    //    Phase 1 — Curriculum Learning: 1v1 melee only.
+    //    Both sides use the same Swordsman unit.  RL defender gets 25
+    //    (vs attacker 20) to start with a clear advantage, accelerating
+    //    early positive reward signals for PPO.
+    //    Note: Army control is derived from Players::GetPlayerControl(color),
+    //    which we set to CONTROL_AI above.
+    Army attArmy;
+    attArmy.SetColor( attColor );
+    attArmy.GetTroop( 0 )->Set( Monster::SWORDSMAN, 20 );
+
+    Army defArmy;
+    defArmy.SetColor( defColor );
+    defArmy.GetTroop( 0 )->Set( Monster::SWORDSMAN, 25 );
+
+    // Optional commander for the hero/spell line of work.  Gated by an environment
+    // variable so every existing curriculum run stays bit-identical.
+    const bool heroMode = std::getenv( "FHEROES2_RL_HERO" ) != nullptr;
+    const char * manaEnv = std::getenv( "FHEROES2_RL_HERO_MANA" );
+    const uint32_t heroMana = manaEnv ? static_cast<uint32_t>( ( std::max )( 1, std::atoi( manaEnv ) ) ) : 20;
+    static Heroes attackerHero( Heroes::LORDKILBURN, Race::KNGT );
+    static Heroes defenderHero( Heroes::LORDKILBURN, Race::KNGT );
+    if ( heroMode ) {
+        // Spell power defaults to the hero's own value (1) so every existing run keeps
+        // its behaviour.  At power 1 a Magic Arrow does 10 damage against a 90-damage
+        // attack, which makes casting strictly worse than attacking; raising it is what
+        // makes the spell decision worth evaluating at all.
+        static const int spellPower = []() {
+            const char * env = std::getenv( "FHEROES2_RL_HERO_POWER" );
+            return env != nullptr ? ( std::max )( 1, std::atoi( env ) ) : 1;
+        }();
+        attackerHero.SetColor( attColor );
+        defenderHero.SetColor( defColor );
+        attackerHero.setPowerBaseValue( spellPower );
+        defenderHero.setPowerBaseValue( spellPower );
+        attackerHero.PickupArtifact( Artifact::MAGIC_BOOK );
+        defenderHero.PickupArtifact( Artifact::MAGIC_BOOK );
+        attackerHero.AppendSpellToBook( Spell( Spell::ARROW ), true );
+        defenderHero.AppendSpellToBook( Spell( Spell::ARROW ), true );
+        // A heal and an area spell, available only behind their own switch.  With them on,
+        // the spell head sat at 0.093 even after 22 rounds: one bonus per cast slot cannot
+        // tell a heal from a damage spell, so it spent mana on the wrong one.  Left off by
+        // default so the shipped v012 behaviour is unchanged.
+        if ( std::getenv( "FHEROES2_RL_HERO_EXTRA_SPELLS" ) != nullptr ) {
+            attackerHero.AppendSpellToBook( Spell( Spell::CURE ), true );
+            defenderHero.AppendSpellToBook( Spell( Spell::CURE ), true );
+            attackerHero.AppendSpellToBook( Spell( Spell::FIREBALL ), true );
+            defenderHero.AppendSpellToBook( Spell( Spell::FIREBALL ), true );
+        }
+        // Explicit opt-in for full-spell protocol checks and future curricula.
+        const char * allSpells = std::getenv( "FHEROES2_RL_HERO_ALL_SPELLS" );
+        if ( allSpells != nullptr && std::string( allSpells ) == "1" ) {
+            for ( const int id : Spell::getAllSpellIdsSuitableForSpellBook() ) {
+                if ( Spell( id ).isCombat() ) {
+                    attackerHero.AppendSpellToBook( Spell( id ), true );
+                    defenderHero.AppendSpellToBook( Spell( id ), true );
+                }
+            }
+        }
+        attackerHero.SetSpellPoints( heroMana );
+        defenderHero.SetSpellPoints( heroMana );
+        attArmy.SetCommander( &attackerHero );
+        defArmy.SetCommander( &defenderHero );
+        ERROR_LOG( "RL hero probe: commanders attached, power=" << spellPower )
+    }
+
+    ERROR_LOG( "RL Auto-Loop: armies created, entering battle loop" )
+
+    // 4. Save original troop state for reset between battles.
+    //    Must use Army (not Troops) because Army allocates 5 Troop slots
+    //    in its constructor, while Troops is just an empty vector<Troop*>.
+    Army attBackup;
+    attBackup.Assign( attArmy );
+    Army defBackup;
+    defBackup.Assign( defArmy );
+
+    // Opt-in reproducible curriculum. The ordinary four training modes retain
+    // their existing setup when this file is absent. Each row is one battle.
+    nlohmann::json scenarios;
+    const char * scenarioPath = std::getenv( "FHEROES2_RL_SCENARIOS" );
+    if ( scenarioPath != nullptr && scenarioPath[0] != '\0' ) {
+        std::ifstream input( scenarioPath );
+        if ( !input ) {
+            throw std::runtime_error( "Cannot open FHEROES2_RL_SCENARIOS" );
+        }
+        input >> scenarios;
+        if ( !scenarios.is_array() || scenarios.empty() ) {
+            throw std::runtime_error( "RL scenarios must be a nonempty array" );
+        }
+        for ( const auto & scene : scenarios ) {
+            const auto & seed = scene.at( "seed" );
+            if ( !seed.is_number_integer() || seed.get<uint64_t>() > 4294967295ULL ) {
+                throw std::runtime_error( "RL map seed must be an unsigned 32-bit integer" );
+            }
+            scene.at( "dummy" ).get<bool>();
+            for ( const char * side : { "attacker", "defender" } ) {
+                const auto & troops = scene.at( side );
+                if ( !troops.is_array() || troops.empty() || troops.size() > 5 ) {
+                    throw std::runtime_error( "RL scenarios require one to five troop stacks per side" );
+                }
+                for ( const auto & troop : troops ) {
+                    const int id = troop.at( "monster" ).get<int>();
+                    const int count = troop.at( "count" ).get<int>();
+                    // Any real monster the engine knows; random-monster placeholders
+                    // and UNKNOWN are rejected by Monster::isValid().
+                    const bool supportedMonster = Monster( id ).isValid();
+                    if ( !supportedMonster || count < 1 || count > 1000 ) {
+                        throw std::runtime_error( "RL scenarios require a real monster id and 1..1000 units" );
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Infinite battle loop
+    uint32_t battleCount = 0;
+
+    while ( true ) {
+        ++battleCount;
+        ERROR_LOG( "RL Auto-Loop: starting battle #" << battleCount )
+
+        // Reset armies to original state (battle modifies troop counts)
+        attArmy.Assign( attBackup );
+        defArmy.Assign( defBackup );
+        if ( heroMode ) {
+            // Heroes carry spell points and the "already cast" flag across battles;
+            // restore both so every scene starts from the same state.
+            attackerHero.SetSpellPoints( heroMana );
+            defenderHero.SetSpellPoints( heroMana );
+            attackerHero.ResetModes( Heroes::SPELLCASTED );
+            defenderHero.ResetModes( Heroes::SPELLCASTED );
+        }
+
+        if ( !scenarios.is_null() ) {
+            const auto & scene = scenarios[( battleCount - 1 ) % scenarios.size()];
+            world.setRLBattleSeed( scene.at( "seed" ).get<uint32_t>() );
+            // Seed the damage rolls from the scenario as well.  Without this the battle
+            // draws from std::random_device, so replaying the same scenario gave a
+            // different fight every time and small-sample scores were meaningless.
+            Rand::ResetThreadRandomDevice( scene.at( "seed" ).get<uint32_t>() );
+            const char * dummy = scene.at( "dummy" ).get<bool>() ? "1" : "0";
+#ifdef _WIN32
+            _putenv_s( "FHEROES2_RL_DUMMY_LOOP", dummy );
+#else
+            setenv( "FHEROES2_RL_DUMMY_LOOP", dummy, 1 );
+#endif
+            for ( auto entry : { std::make_pair( &attArmy, "attacker" ), std::make_pair( &defArmy, "defender" ) } ) {
+                entry.first->Clean();
+                size_t slot = 0;
+                for ( const auto & troop : scene.at( entry.second ) ) {
+                    entry.first->GetTroop( slot++ )->Set( troop.at( "monster" ).get<int>(), troop.at( "count" ).get<uint32_t>() );
+                }
+                // TEMP DIAGNOSTIC: report what actually landed in the army right after the
+                // scene assignment, so a truncation can be attributed to this loop or to
+                // something between here and Battle::Loader.
+            }
+            // TEMP DIAGNOSTIC: state immediately before the battle starts.
+        }
+
+        // Run one battle — Battle::Loader internally checks FHEROES2_RL_PORT
+        // and FHEROES2_RL_SIDE to connect to the Python RL agent.
+        // The battle runs headless (no interface) because both sides are AI.
+        try {
+            Battle::Loader( attArmy, defArmy, 1 );
+        }
+        catch ( const std::exception & e ) {
+            ERROR_LOG( "RL Auto-Loop: battle #" << battleCount << " threw exception: " << e.what() )
+        }
+        catch ( ... ) {
+            ERROR_LOG( "RL Auto-Loop: battle #" << battleCount << " threw unknown exception" )
+        }
+
+        ERROR_LOG( "RL Auto-Loop: battle #" << battleCount << " ended, looping..." )
+    }
 }
 
 fheroes2::GameMode Game::StartGame()

@@ -46,6 +46,7 @@ class Army;
 class Artifact;
 class Castle;
 class HeroBase;
+class RLBridge;
 
 namespace Rand
 {
@@ -54,6 +55,10 @@ namespace Rand
 
 namespace Battle
 {
+    struct RLSnapshotSession;
+    // Unwinds the active turn stack to Loader before rebuilding the Arena.
+    struct RLRestoreRequest {};
+
     class Bridge;
     class Catapult;
     class Force;
@@ -64,7 +69,6 @@ namespace Battle
     class Units;
 
     enum class TowerType : uint8_t;
-
     enum class SiegeWeaponType
     {
         Catapult,
@@ -93,6 +97,8 @@ namespace Battle
 
     class Arena
     {
+        friend class ::RLBridge;
+
     public:
         Arena( Army & attackingArmy, Army & defendingArmy, const int32_t tileIndex, const bool isShowInterface, Rand::PCG32 & randomGenerator );
         Arena( const Arena & ) = delete;
@@ -109,6 +115,35 @@ namespace Battle
         bool AutoCombatInProgress() const;
         bool EnemyOfAIHasAutoCombatInProgress() const;
         bool CanToggleAutoCombat() const;
+
+        // RL mode: when enabled, AI unit turns are handled by an external
+        // Python agent via TCP socket instead of the built-in rule-based AI.
+        // rlSide controls which side(s) are intercepted by the Python agent:
+        //   RLSide::Both      — both attacker and defender AI turns go to Python
+        //   RLSide::Defender  — only defender AI turns go to Python; attacker
+        //                        uses the built-in rule-based AI::BattlePlanner
+        //   RLSide::Attacker  — only attacker AI turns go to Python; defender
+        //                        uses the built-in rule-based AI::BattlePlanner
+        // Observer streams native Rule-vs-Rule states without requesting actions.
+        enum class RLSide : uint8_t { Both = 0, Defender = 1, Attacker = 2, Observer = 3 };
+
+        void enableRLMode( uint16_t port, RLSide side = RLSide::Both, std::shared_ptr<RLSnapshotSession> session = {} );
+        std::shared_ptr<RLSnapshotSession> getRLSnapshotSession() const { return _rlSnapshotSession; }
+        void sendRLTerminalState();
+        void setRLActionFeedback( std::string feedback )
+        {
+            _rlLastActionFeedback = std::move( feedback );
+        }
+        bool isRLMode() const
+        {
+            return _rlMode;
+        }
+        void setRLTerminationReason( const std::string & reason )
+        {
+            if ( _rlMode ) {
+                _rlTerminationReason = reason;
+            }
+        }
 
         uint32_t GetTurnNumber() const
         {
@@ -202,7 +237,7 @@ namespace Battle
             return _battlePathfinder.getClosestReachablePosition( unit, position );
         }
 
-        void ApplyAction( Command & );
+        bool ApplyAction( Command & );
 
         // Returns a list of targets that will be affected by the given spell casted by the given hero and applied
         // to a cell with a given index. This method can be used by external code to evaluate the applicability of
@@ -214,8 +249,12 @@ namespace Battle
 
         bool isSpellcastDisabled() const;
         bool isDisableCastSpell( const Spell & spell, std::string * msg = nullptr ) const;
+        bool isDisableCastSpellForHero( const Spell & spell, const HeroBase * commander, bool checkThisTurn, std::string * msg = nullptr ) const;
 
-        bool isAbleToResurrectFromGraveyard( const int32_t index, const Spell & spell ) const;
+        bool isAbleToResurrectFromGraveyard( const int32_t index, const Spell & spell, const HeroBase * hero = nullptr ) const;
+
+        std::vector<Unit *> getRemainingUnitOrder() const;
+        double getDefenseConditionAtCell( int32_t index ) const;
 
         Indexes getCellsOccupiedByGraveyard() const;
         std::vector<const Unit *> getGraveyardUnits( const int32_t index ) const;
@@ -294,8 +333,10 @@ namespace Battle
 
         void ApplyActionRetreat( const Command & cmd );
         void ApplyActionSurrender( const Command & cmd );
-        void ApplyActionAttack( Command & cmd );
-        void ApplyActionMove( Command & cmd );
+        bool ApplyActionAttack( Command & cmd );
+        // Read-only teacher export: compare explicit native attack geometry with the wire's automatic geometry.
+        static bool isRLAttackGeometryEquivalent( const Unit & attacker, const Unit & defender, int32_t dst, int32_t target, int direction );
+        bool ApplyActionMove( Command & cmd );
         void ApplyActionSkip( Command & cmd );
         void ApplyActionMorale( Command & cmd );
         void ApplyActionSpellCast( Command & cmd );
@@ -320,7 +361,7 @@ namespace Battle
         // then an attempt will be made to calculate it automatically based on the adjacency of the unit cells. If
         // the specified direction of the attack (dir) is negative, then an attempt will be made to calculate it
         // automatically. When an attack is made by firing a shot, the dir should be UNKNOWN (zero).
-        void BattleProcess( Unit & attacker, Unit & defender, int32_t tgt = -1, int dir = -1 );
+        void BattleProcess( Unit & attacker, Unit & defender, int32_t tgt = -1, int dir = -1, const char * phase = "attack" );
 
         // Creates and returns a fully combat-ready elemental, which will be already placed on the board. It's
         // the caller's responsibility to make sure that a given spell is capable of creating an elemental
@@ -371,6 +412,30 @@ namespace Battle
         Rand::PCG32 & _randomGenerator;
 
         TroopsUidGenerator _uidGenerator;
+
+        // RL training environment members
+        bool _rlMode{ false };
+        RLSide _rlSide{ RLSide::Both };
+        std::shared_ptr<::RLBridge> _rlBridge;
+        std::shared_ptr<RLSnapshotSession> _rlSnapshotSession;
+        std::string _rlLastActionFeedback;
+        bool _rlActionFeedbackPending{ false };
+        std::string _rlPendingActionJson;
+        bool _rlDiagnostics{ false };
+        std::vector<std::string> _rlEvents;
+        std::string _rlInitialState;
+        std::string _rlTerminationReason;
+
+        // Returns true if the current unit should be controlled by the Python
+        // RL agent (based on _rlSide and the unit's army color).
+        bool shouldRLControlCurrentUnit() const;
+
+        // Handles a unit turn in RL mode: exports state, waits for Python
+        // agent action, and fills 'actions' with the resulting commands.
+        void rlUnitTurn( Actions & actions );
+        bool replayRLActions( Actions & actions, bool & endOfTurn );
+        void recordRLActions( const Actions & actions, bool endOfTurn );
+        bool requestRLRestore( const std::string & request );
 
         enum
         {

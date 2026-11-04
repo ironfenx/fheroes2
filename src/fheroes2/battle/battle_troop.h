@@ -139,6 +139,15 @@ namespace Battle
         }
 
         bool isHaveDamage() const;
+        bool hasAttackedThisTurn() const
+        {
+            return _hasAttackedThisTurn;
+        }
+
+        void recordAttack()
+        {
+            _hasAttackedThisTurn = true;
+        }
         bool isOutOfCastleWalls() const;
 
         std::string String( const bool more = false ) const;
@@ -167,6 +176,7 @@ namespace Battle
 
         uint32_t GetAttack() const override;
         uint32_t GetDefense() const override;
+        uint32_t getDefenseAtPosition( const Position & position ) const;
 
         PlayerColor GetArmyColor() const
         {
@@ -232,7 +242,7 @@ namespace Battle
 
         uint32_t CalculateMinDamage( const Unit & enemy ) const;
         uint32_t CalculateMaxDamage( const Unit & enemy ) const;
-        uint32_t CalculateDamageUnit( const Unit & enemy, double dmg ) const;
+        uint32_t CalculateDamageUnit( const Unit & enemy, double dmg, bool forceMelee = false, const Position * enemyPosition = nullptr ) const;
 
         // Returns average estimated damage the current unit can do for the specific enemy unit.
         uint32_t getPotentialDamage( const Unit & enemy ) const;
@@ -380,6 +390,7 @@ namespace Battle
         uint8_t _customAlphaMask{ 255 };
 
         bool _isReflected{ false };
+        bool _hasAttackedThisTurn{ false };
         // Whether a unit performs a retaliatory attack while being blinded (i.e. with reduced efficiency)
         bool _blindRetaliation{ false };
     };

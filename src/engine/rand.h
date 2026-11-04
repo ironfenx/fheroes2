@@ -162,6 +162,12 @@ namespace Rand
 
     PCG32 & CurrentThreadRandomDevice();
 
+    // Replaces the per-thread generator with one derived from `seed`.  Battles use
+    // this so a given scenario replays identically: without it the damage rolls come
+    // from std::random_device and the same model on the same map can win or lose
+    // depending on the run, which made evaluation impossible to compare.
+    void ResetThreadRandomDevice( uint64_t seed );
+
     uint32_t Get( uint32_t from, uint32_t to = 0 );
 
     template <typename T, std::enable_if_t<std::is_enum_v<T>, bool> = true>

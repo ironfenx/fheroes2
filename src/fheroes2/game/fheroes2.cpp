@@ -307,6 +307,8 @@ int main( int argc, char ** argv )
         InitDataDir();
         ReadConfigs();
 
+        ERROR_LOG( "RL TRACE: configs read, starting core init" )
+
         std::set<fheroes2::SystemInitializationComponent> coreComponents{ fheroes2::SystemInitializationComponent::Audio,
                                                                           fheroes2::SystemInitializationComponent::Video };
 
@@ -316,10 +318,14 @@ int main( int argc, char ** argv )
 
         const fheroes2::CoreInitializer coreInitializer( coreComponents );
 
+        ERROR_LOG( "RL TRACE: core init done, starting display+data init" )
+
         DEBUG_LOG( DBG_GAME, DBG_INFO, conf.String() )
 
         const DisplayInitializer displayInitializer;
         const DataInitializer dataInitializer;
+
+        ERROR_LOG( "RL TRACE: display+data init done, starting audio init" )
 
         ListFiles midiSoundFonts;
         {
@@ -364,6 +370,18 @@ int main( int argc, char ** argv )
 
         // Initialize game data.
         Game::Init();
+
+        ERROR_LOG( "RL TRACE: Game::Init() done, checking AUTO_LOOP env" )
+
+        // Check for RL auto-loop mode — skip all UI and run battles indefinitely
+        if ( const char * autoLoopEnv = std::getenv( "FHEROES2_RL_AUTO_LOOP" ); autoLoopEnv != nullptr && std::string( autoLoopEnv ) == "1" ) {
+            ERROR_LOG( "RL TRACE: FHEROES2_RL_AUTO_LOOP=1 detected — entering RunRLAutoLoop()" )
+            Game::RunRLAutoLoop();
+            // RunRLAutoLoop never returns (infinite loop), but just in case:
+            return EXIT_SUCCESS;
+        }
+
+        ERROR_LOG( "RL TRACE: AUTO_LOOP not set, entering normal game flow" )
 
         if ( conf.isShowIntro() ) {
             fheroes2::showTeamInfo();
