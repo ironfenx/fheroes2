@@ -80,7 +80,13 @@ def training_scenarios(stage, round_index):
 
 @contextmanager
 def engine(scene_file, agent_side="defender", control=None, diagnostics=False, reward_version=None,
-           executable=None, teacher=False, observation_schema="vt2", resource_spec=None):
+           executable=None, teacher=False, observation_schema="vt2", resource_spec=None,
+           show_window=False):
+    """Launch the engine and establish an RL session.
+
+    Set show_window=True for interactive battle viewing. Training and batch
+    evaluation keep the default hidden-window behavior.
+    """
     if agent_side not in ("attacker", "defender", "observer", "both", "rule"):
         raise ValueError(agent_side)
     export_rule = agent_side == "rule"
@@ -109,7 +115,7 @@ def engine(scene_file, agent_side="defender", control=None, diagnostics=False, r
     if diagnostics:
         child_env["FHEROES2_RL_VERIFY_OBSERVATION"] = "1"
     startup = subprocess.STARTUPINFO() if os.name == "nt" else None
-    if startup is not None:
+    if startup is not None and not show_window:
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = 0
     proc = None

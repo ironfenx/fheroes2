@@ -14,7 +14,7 @@
 
 - `codex/rl-stable`：默认发布分支，使用保存的 0.650 配置中的网络、编码和搜索脚本，并补齐运行依赖。
 - `codex/rl-development`：保留后续架构、训练和诊断实验，适合继续开发。
-- [rl-0650-v1 Release](https://github.com/tzl423/fheroes2/releases/tag/rl-0650-v1)：下载选定权重 `battle-ai-0650.zip`。
+- [rl-0650-v1 Release](https://github.com/ironfenx/fheroes2/releases/tag/rl-0650-v1)：下载选定权重 `battle-ai-0650.zip`。
 
 源码包含网络结构、加载器、训练和评估程序；权重通过 Release 分发。模型的 0.650 成绩对应 Top-5 搜索，具体评估范围见 [模型卡](MODEL_CARD.md)。
 
@@ -34,6 +34,17 @@ src/rl_env/.venv/Scripts/python.exe -m pip install -r src/rl_env/requirements.tx
 游戏资源需要按 [安装说明](../../docs/INSTALL.md) 自行准备。研究入口目前使用仓库内 `build/Release/fheroes2.exe`，并将 `build/Release` 作为资源根；请让该目录同时具备运行 DLL、`data`、`files` 和所需游戏资源。游戏原始资源不随本仓库或模型分发。
 
 将 Release 权重放到自行创建的 `src/rl_env/models/battle-ai-0650.zip`，保留模型档案为 ZIP 格式。
+
+## 观战
+
+在 Windows 图形桌面、已构建的 `build/Release/fheroes2.exe` 和所需游戏资源就绪后，从 `src/rl_env` 启动：
+
+```powershell
+.venv/Scripts/python.exe watch_battle.py --model models/battle-ai-0650.zip --side defender
+.venv/Scripts/python.exe watch_battle.py --model models/battle-ai-0650.zip --side attacker --random --step
+```
+
+默认结果写入 `runs/watch_*.json`；临时场景文件使用系统临时目录。需要指定结果文件时传入 `--out <path>`。
 
 ## 冻结评估
 
