@@ -295,6 +295,7 @@ class Fheroes2Env(gym.Env if GYM_AVAILABLE else object):
         reward_threat_elimination_weight: float = 0.01,
         reward_terminal_quality_perfect: float = 1.5,
         reward_terminal_quality_pyrrhic: float = 0.6,
+        strict_opponent: bool = False,
     ):
         """
         Args:
@@ -326,6 +327,7 @@ class Fheroes2Env(gym.Env if GYM_AVAILABLE else object):
         # Which side the RL agent controls / learns from
         self.agent_side = agent_side
         self.self_play = self_play
+        self.strict_opponent = strict_opponent
 
         # Inference callback for self-play: set externally via set_inference_fn
         # Signature: fn(state_dict) -> action_dict
@@ -646,13 +648,14 @@ class Fheroes2Env(gym.Env if GYM_AVAILABLE else object):
         """
         self._inference_fn = fn
 
-    @staticmethod
-    def _get_current_side(state: Dict[str, Any]) -> str:
+    def _get_current_side(self, state: Dict[str, Any]) -> str:
         """Return 'attacker' or 'defender' for the current acting unit."""
         uid = state.get("current_unit_uid")
         for unit in state.get("units", []):
             if unit.get("uid") == uid:
                 return unit.get("side", "attacker")
+        if self.strict_opponent and not state.get("battle_over", False):
+            raise VT2ProtocolError(f"current_unit_uid {uid!r} is not present in state units")
         return "attacker"
 
     def _handle_opponent_turns(self, state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -666,6 +669,8 @@ class Fheroes2Env(gym.Env if GYM_AVAILABLE else object):
             The next agent-side state, or None if the battle ended.
         """
         if self._inference_fn is None:
+            if self.strict_opponent:
+                raise VT2ProtocolError("strict opponent inference requires an inference_fn")
             logger.warning("Self-play mode but no inference_fn set — skipping opponent turn with SKIP")
             return self._send_and_recv({"type": "SKIP"})
 
@@ -687,8 +692,13 @@ class Fheroes2Env(gym.Env if GYM_AVAILABLE else object):
             except VT2ProtocolError:
                 raise
             except Exception as e:
+                if self.strict_opponent:
+                    raise VT2ProtocolError(f"strict opponent inference failed: {e}") from e
                 logger.warning("Inference callback failed: %s — using SKIP", e)
                 opp_action = {"type": "SKIP"}
+
+            if self.strict_opponent and (not isinstance(opp_action, dict) or not opp_action or "type" not in opp_action):
+                raise VT2ProtocolError("strict opponent inference must return a non-empty action dict with a type")
 
             # Send opponent action and receive next state
             next_state = self._send_and_recv(opp_action)
