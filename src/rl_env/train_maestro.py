@@ -9,12 +9,13 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch import nn
 from sb3_contrib import MaskablePPO
 from sb3_contrib.common.maskable.buffers import MaskableRolloutBuffer
 from stable_baselines3.common.logger import configure
 from stable_baselines3.common.utils import obs_as_tensor
 
-from duel_runner import load_model
+from duel_runner import load_model, resolve_device
 from vt2_observation import action_masks, encode_observation
 
 
@@ -117,6 +118,31 @@ def choose_scene(entries, step, staleness_weight, rng):
     return rng.choice(records, p=probabilities / probabilities.sum())
 
 
+def set_learning_rate(model, lr):
+    model.learning_rate = lr
+    model.lr_schedule = lambda _: lr
+    for group in model.policy.optimizer.param_groups:
+        group["lr"] = lr
+
+
+def reset_value_head(model):
+    value_net = getattr(model.policy, "value_net", None)
+    if not isinstance(value_net, nn.Module):
+        raise ValueError("policy does not expose a value network")
+    output_layer = next((layer for layer in reversed(list(value_net.modules()))
+                         if isinstance(layer, nn.Linear) and layer.out_features == 1), None)
+    if output_layer is None:
+        raise ValueError("policy does not expose a scalar value output layer")
+    with torch.no_grad():
+        output_layer.weight.zero_()
+        if output_layer.bias is not None:
+            output_layer.bias.zero_()
+    optimizer = getattr(model.policy, "optimizer", None)
+    if optimizer is not None:
+        for parameter in output_layer.parameters():
+            optimizer.state.pop(parameter, None)
+
+
 def frozen_action(model, state):
     mask = action_masks(state)
     actions = state.get("valid_actions", [])
@@ -144,27 +170,46 @@ def sample_student_action(model, state):
     if not mask[index]:
         raise ValueError(f"student selected invalid action index {index}")
     return index, dict(observation=observation, action=index, value=float(value.reshape(-1)[0]),
-                       log_prob=log_prob.reshape(-1)[0].detach().cpu(), mask=mask)
+                       log_prob=log_prob.reshape(-1)[0].detach(), mask=mask)
 
 
-def ppo_update(model, trajectory, terminal_utility):
-    if terminal_utility is None or not trajectory:
+def collect_replay_batch(pending, trajectory=None, terminal_utility=None, record=None,
+                         batch_size=8, flush=False):
+    if terminal_utility is not None and trajectory:
+        pending.append(dict(trajectory=trajectory, terminal_utility=terminal_utility,
+                            record=record))
+    if not pending or (len(pending) < batch_size and not flush):
         return False
+    batch = list(pending)
+    pending.clear()
+    return batch
+
+
+def ppo_update_batch(model, episodes):
+    episodes = [episode for episode in episodes
+                if episode["terminal_utility"] is not None and episode["trajectory"]]
+    if not episodes:
+        return False
+    total_steps = sum(len(episode["trajectory"]) for episode in episodes)
     buffer_class = model.rollout_buffer_class or MaskableRolloutBuffer
-    buffer = buffer_class(len(trajectory), model.observation_space, model.action_space,
+    buffer = buffer_class(total_steps, model.observation_space, model.action_space,
                           device=model.device, n_envs=1, gamma=model.gamma,
                           gae_lambda=model.gae_lambda, **model.rollout_buffer_kwargs)
     buffer.reset()
-    for index, row in enumerate(trajectory):
-        buffer.add(
-            row["observation"][None, :],
-            np.asarray([row["action"]]),
-            np.asarray([terminal_utility if index == len(trajectory) - 1 else 0.0], dtype=np.float32),
-            np.asarray([index == 0], dtype=bool),
-            torch.as_tensor([row["value"]], device=model.device),
-            row["log_prob"].reshape(1),
-            action_masks=row["mask"][None, :],
-        )
+    for episode in episodes:
+        trajectory = episode["trajectory"]
+        terminal_utility = episode["terminal_utility"]
+        for index, row in enumerate(trajectory):
+            buffer.add(
+                row["observation"][None, :],
+                np.asarray([row["action"]]),
+                np.asarray([terminal_utility if index == len(trajectory) - 1 else 0.0],
+                           dtype=np.float32),
+                np.asarray([index == 0], dtype=bool),
+                torch.as_tensor([row["value"]], device=model.device),
+                row["log_prob"].reshape(1),
+                action_masks=row["mask"][None, :],
+            )
     buffer.compute_returns_and_advantage(torch.zeros(1, device=model.device), np.asarray([True]))
     previous_buffer = model.rollout_buffer
     previous_batch_size = model.batch_size
@@ -173,8 +218,8 @@ def ppo_update(model, trajectory, terminal_utility):
         model.set_logger(configure(None, []))
         model.rollout_buffer = buffer
         model._current_progress_remaining = 1.0
-        model.num_timesteps += len(trajectory)
-        if len(trajectory) == 1:
+        model.num_timesteps += total_steps
+        if total_steps == 1:
             model.batch_size = 1
             model.normalize_advantage = False
             MaskablePPO.train(model)
@@ -185,6 +230,11 @@ def ppo_update(model, trajectory, terminal_utility):
         model.batch_size = previous_batch_size
         model.normalize_advantage = previous_normalize_advantage
     return True
+
+
+def ppo_update(model, trajectory, terminal_utility):
+    return ppo_update_batch(model, [dict(trajectory=trajectory,
+                                         terminal_utility=terminal_utility)])
 
 
 def apply_episode_update(model, branch, trajectory, terminal_utility):
@@ -201,11 +251,13 @@ def play_battle(scene_file, scene, student, opponent, student_side, max_steps=20
     steps = 0
     terminal_utility = None
     error = None
-    with engine(scene_file, agent_side="both", reward_version="melee_v2") as base:
-        base.agent_side = student_side
-        base.self_play = True
-        base.strict_opponent = True
-        base.set_inference_fn(lambda observation: frozen_action(opponent, observation))
+    engine_side = student_side if opponent is None else "both"
+    with engine(scene_file, agent_side=engine_side, reward_version="melee_v2") as base:
+        if opponent is not None:
+            base.agent_side = student_side
+            base.self_play = True
+            base.strict_opponent = True
+            base.set_inference_fn(lambda observation: frozen_action(opponent, observation))
         base.return_terminal_on_reset = True
         try:
             state, _ = base.reset()
@@ -264,6 +316,9 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--resume", type=Path, required=True)
     parser.add_argument("--opponents", type=Path, nargs="+", required=True)
+    parser.add_argument("--include-rule-ai", action="store_true")
+    parser.add_argument("--learning-rate", type=float)
+    parser.add_argument("--target-kl", type=float)
     parser.add_argument("--side", choices=("attacker", "defender"), required=True)
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--episodes", type=int, default=20)
@@ -271,13 +326,17 @@ def parse_args(argv=None):
     parser.add_argument("--opp-explore-lambda", type=float, default=0.2)
     parser.add_argument("--staleness-weight", type=float, default=0.3)
     parser.add_argument("--buffer-size", type=int, default=32)
+    parser.add_argument("--replay-batch-episodes", type=int, default=8)
+    parser.add_argument("--reset-value-head", action="store_true")
     parser.add_argument("--scene-source", choices=("three", "random"), default="three")
     parser.add_argument("--snapshot-every", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--profile", choices=("hero", "no-hero"), default="hero")
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     args = parser.parse_args(argv)
-    if args.episodes < 1 or args.buffer_size < 1 or args.snapshot_every < 0:
-        parser.error("episodes and buffer size must be positive and snapshot interval nonnegative")
+    if (args.episodes < 1 or args.buffer_size < 1 or args.replay_batch_episodes < 1
+            or args.snapshot_every < 0):
+        parser.error("episodes, buffer size, and replay batch size must be positive and snapshot interval nonnegative")
     if not 0 <= args.replay_prob <= 1 or not 0 <= args.opp_explore_lambda <= 1:
         parser.error("replay and opponent exploration probabilities must be in [0, 1]")
     if not 0 <= args.staleness_weight <= 1:
@@ -298,21 +357,31 @@ def main(argv=None):
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     torch.set_num_threads(1)
+    device = resolve_device(args.device)
 
-    student = load_model(args.resume)
+    student = load_model(args.resume, device=device)
+    if args.learning_rate is not None:
+        set_learning_rate(student, args.learning_rate)
+    if args.target_kl is not None:
+        student.target_kl = args.target_kl
+    parameters_before = [parameter.detach().clone() for parameter in student.policy.parameters()]
+    if args.reset_value_head:
+        reset_value_head(student)
     models = {}
     buffers = {}
     for index, path in enumerate(args.opponents, 1):
         opponent_id = f"opp{index}:{path.stem}"
-        model = load_model(path)
+        model = load_model(path, device=device)
         for candidate in (student, model):
             if tuple(candidate.observation_space.shape) != (9768,) or candidate.action_space.n != 256:
                 raise ValueError("MAESTRO requires VT2 9768/256 checkpoints")
         model.policy.set_training_mode(False)
         models[opponent_id] = model
         buffers[opponent_id] = {}
+    if args.include_rule_ai:
+        models["rule_ai"] = None
+        buffers["rule_ai"] = {}
 
-    parameters_before = [parameter.detach().clone() for parameter in student.policy.parameters()]
     rng = random.Random(args.seed)
     chooser = np.random.default_rng(args.seed)
     generator = SceneGenerator(args.scene_source, args.seed)
@@ -325,11 +394,32 @@ def main(argv=None):
     episode = 0
     branch_counts = Counter()
     opponent_counts = Counter()
+    pending_replays = []
+    curriculum_rows = []
     next_snapshot = 1
     minimum_episodes = max(args.episodes, len(models))
 
+    def train_replay_batch(batch):
+        nonlocal replay_updates, student_version, next_snapshot
+        if not ppo_update_batch(student, batch):
+            return False
+        if batch[-1]["record"] is not None:
+            batch[-1]["record"]["updated_student"] = True
+        replay_updates += 1
+        student_version += 1
+        if args.snapshot_every and replay_updates % args.snapshot_every == 0:
+            snapshot = args.run_dir / f"student_snapshot_{next_snapshot:04d}.zip"
+            student.save(str(snapshot))
+            snapshot_id = f"snapshot{next_snapshot}:{snapshot.stem}"
+            frozen = load_model(snapshot, device=device)
+            frozen.policy.set_training_mode(False)
+            models[snapshot_id] = frozen
+            buffers[snapshot_id] = {}
+            next_snapshot += 1
+        return True
+
     def run_episode(opponent_id, branch, replay_entry=None):
-        nonlocal episode, student_version, total_steps, valid_episodes, replay_updates, next_snapshot
+        nonlocal episode, total_steps, valid_episodes
         scene = copy.deepcopy(replay_entry["scene"] if replay_entry else generator.next())
         write_json(scene_file, [scene])
         student_for_episode = student_version
@@ -340,7 +430,6 @@ def main(argv=None):
         rmax = current["Rmax"] if current else None
         regret = current["regret"] if current else None
         buffer_action = "ignored"
-        updated_student = False
         scoring_step = total_steps + result["steps"]
 
         if valid:
@@ -354,20 +443,6 @@ def main(argv=None):
             if branch == "replay":
                 if scene_key(scene) in buffers[opponent_id]:
                     entry["last_replay_step"] = scoring_step
-                updated_student = apply_episode_update(student, branch, result["trajectory"],
-                                                       terminal_utility)
-                if updated_student:
-                    replay_updates += 1
-                    student_version += 1
-                    if args.snapshot_every and replay_updates % args.snapshot_every == 0:
-                        snapshot = args.run_dir / f"student_snapshot_{next_snapshot:04d}.zip"
-                        student.save(str(snapshot))
-                        snapshot_id = f"snapshot{next_snapshot}:{snapshot.stem}"
-                        frozen = load_model(snapshot)
-                        frozen.policy.set_training_mode(False)
-                        models[snapshot_id] = frozen
-                        buffers[snapshot_id] = {}
-                        next_snapshot += 1
 
         total_steps += result["steps"]
         episode += 1
@@ -377,8 +452,16 @@ def main(argv=None):
                    opponent_id=opponent_id, branch=branch,
                    scene_key=scene_key(scene), terminal_utility=terminal_utility,
                    rmax=rmax, mean_value=result["mean_value"], regret=regret,
-                   updated_student=bool(updated_student), buffer_action=buffer_action,
-                   steps=result["steps"])
+                   updated_student=False,
+                   replay_queued=bool(valid and branch == "replay" and result["trajectory"]),
+                   buffer_action=buffer_action, steps=result["steps"])
+        curriculum_rows.append(row)
+        if row["replay_queued"]:
+            batch = collect_replay_batch(
+                pending_replays, result["trajectory"], terminal_utility, row,
+                args.replay_batch_episodes)
+            if batch:
+                train_replay_batch(batch)
         with curriculum_path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
         print(json.dumps(row, ensure_ascii=False), flush=True)
@@ -396,17 +479,27 @@ def main(argv=None):
         entry = choose_scene(buffers[opponent_id], total_steps, args.staleness_weight, chooser)
         run_episode(opponent_id, "replay", entry)
 
+    final_batch = collect_replay_batch(pending_replays, batch_size=args.replay_batch_episodes,
+                                       flush=True)
+    if final_batch and train_replay_batch(final_batch):
+        with curriculum_path.open("w", encoding="utf-8") as stream:
+            for row in curriculum_rows:
+                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+
     student.save(str(args.run_dir / "final_model.zip"))
     weights_changed = any(not torch.equal(before, after.detach())
                           for before, after in zip(parameters_before, student.policy.parameters()))
     summary = dict(
         episodes=episode,
         requested_episodes=args.episodes,
+        include_rule_ai=args.include_rule_ai,
         valid_episodes=valid_episodes,
         invalid_episodes=episode - valid_episodes,
         probe_episodes=branch_counts["probe"],
         replay_episodes=branch_counts["replay"],
         replay_updates=replay_updates,
+        replay_batch_episodes=args.replay_batch_episodes,
+        reset_value_head=bool(args.reset_value_head),
         student_version=student_version,
         opponent_draws=dict(opponent_counts),
         buffer_highest_regret={opponent_id: max((entry["regret"] for entry in entries.values()),
@@ -414,6 +507,7 @@ def main(argv=None):
                                for opponent_id, entries in buffers.items()},
         buffer_entries={opponent_id: len(entries) for opponent_id, entries in buffers.items()},
         student_weights_changed=weights_changed,
+        device=device,
     )
     write_json(args.run_dir / "summary.json", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2))

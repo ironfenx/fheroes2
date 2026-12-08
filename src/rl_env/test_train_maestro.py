@@ -1,15 +1,19 @@
 """Offline tests for MAESTRO sampling, regret buffers, and branch updates."""
 import copy
+import json
 import random
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import MagicMock, call, patch
 
 import gymnasium as gym
 import numpy as np
 import torch
 from gymnasium import spaces
 
-from train_maestro import apply_episode_update, choose_opponent, play_battle, update_buffer
+from train_maestro import (apply_episode_update, choose_opponent, collect_replay_batch,
+                           main, play_battle, ppo_update_batch, reset_value_head, update_buffer)
 from train_ppo import BattleBatchMaskablePPO
 
 
@@ -145,8 +149,85 @@ class MaestroUpdateTests(unittest.TestCase):
         self.assertTrue(any(not torch.equal(before, after) for before, after in
                             zip(parameters, self.model.policy.parameters())))
 
+    def test_reset_value_head_preserves_actor_logits(self):
+        observations = torch.as_tensor(np.full((1, 4), 0.25, dtype=np.float32))
+        masks = np.ones((1, 2), dtype=bool)
+        with torch.no_grad():
+            original_logits = self.model.policy.get_distribution(
+                observations, action_masks=masks).distribution.logits.clone()
+            original_value = self.model.policy.predict_values(observations)
+        self.assertGreater(float(original_value.abs().max()), 1e-8)
+
+        reset_value_head(self.model)
+
+        with torch.no_grad():
+            reset_logits = self.model.policy.get_distribution(
+                observations, action_masks=masks).distribution.logits
+            reset_value = self.model.policy.predict_values(observations)
+        self.assertTrue(torch.equal(original_logits, reset_logits))
+        self.assertLess(float(reset_value.abs().max()), 1e-8)
+
+    def test_replay_batch_waits_for_threshold_and_keeps_episode_starts(self):
+        pending = []
+        parameters = [parameter.detach().clone() for parameter in self.model.policy.parameters()]
+        first = dict(trajectory=self.trajectory[:2], terminal_utility=1.0)
+        second = dict(trajectory=self.trajectory[2:], terminal_utility=-1.0)
+
+        batch = collect_replay_batch(pending, first["trajectory"], first["terminal_utility"],
+                                    batch_size=2)
+        self.assertFalse(batch)
+        self.assertTrue(all(torch.equal(before, after) for before, after in
+                            zip(parameters, self.model.policy.parameters())))
+
+        batch = collect_replay_batch(pending, second["trajectory"], second["terminal_utility"],
+                                     batch_size=2)
+        self.assertEqual(len(batch), 2)
+        captured_starts = []
+        original_train = self.model.train
+
+        def capture_episode_starts():
+            captured_starts.extend(self.model.rollout_buffer.episode_starts[:, 0].tolist())
+            original_train()
+
+        with patch.object(self.model, "train", side_effect=capture_episode_starts):
+            self.assertTrue(ppo_update_batch(self.model, batch))
+
+        self.assertEqual(captured_starts, [True, False, True, False])
+        self.assertTrue(any(not torch.equal(before, after) for before, after in
+                            zip(parameters, self.model.policy.parameters())))
+
 
 class MaestroBridgeTests(unittest.TestCase):
+    def test_rule_ai_has_own_probe_buffer_and_single_side_engine(self):
+        model = MagicMock()
+        model.observation_space.shape = (9768,)
+        model.action_space.n = 256
+        with tempfile.TemporaryDirectory() as directory, patch("train_maestro.load_model",
+                return_value=model), patch("train_maestro.configure_profile"), patch(
+                "train_maestro.SceneGenerator.next", side_effect=[{"seed": 1}, {"seed": 2}]), patch(
+                "train_maestro.sample_student_action", return_value=(0, {"value": 0.0})), patch(
+                "train_curriculum.engine") as engine:
+            arenas = [MagicMock(), MagicMock()]
+            for arena in arenas:
+                arena.__enter__.return_value = arena
+                arena.self_play = False
+                arena.reset.return_value = ({"valid_actions": [1]}, {})
+                arena.step.return_value = ({"battle_over": True, "winner_side": "defender"},
+                                           0, True, False, {})
+            engine.side_effect = arenas
+            main(["--resume", __file__, "--opponents", __file__, "--include-rule-ai",
+                  "--side", "defender", "--run-dir", directory, "--episodes", "2"])
+            scene_file = Path(directory) / "current_scene.json"
+            self.assertEqual(engine.call_args_list, [
+                call(scene_file, agent_side="both", reward_version="melee_v2"),
+                call(scene_file, agent_side="defender", reward_version="melee_v2")])
+            self.assertFalse(arenas[1].self_play)
+            arenas[1].set_inference_fn.assert_not_called()
+            summary = json.loads((Path(directory) / "summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(summary["include_rule_ai"])
+            self.assertEqual(summary["buffer_entries"], {f"opp1:{Path(__file__).stem}": 1,
+                                                        "rule_ai": 1})
+
     def test_both_side_bridge_is_configured_before_reset(self):
         class Arena:
             agent_side = "defender"
@@ -171,7 +252,7 @@ class MaestroBridgeTests(unittest.TestCase):
 
         arena = Arena()
         with patch("train_curriculum.engine", return_value=arena):
-            result = play_battle("unused.json", {}, None, None, "attacker")
+            result = play_battle("unused.json", {}, None, object(), "attacker")
         self.assertIsNone(result["terminal_utility"])
         self.assertEqual(result["error"], "no_student_decisions")
 
